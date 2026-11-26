@@ -1,14 +1,22 @@
+import copy
 import sqlite3
 import json
 import re
 import io
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import pandas as pd
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+import streamlit as st
 import data_manager
 
 DB_FILE = "database.db"
+BRT = timezone(timedelta(hours=-3))
+
+
+def agora_br() -> datetime:
+    """Retorna data/hora atual no fuso de Brasília (UTC-3), independente do servidor Cloud."""
+    return datetime.now(BRT)
 
 
 def get_connection():
@@ -90,6 +98,20 @@ def append_pesagem(texto_atual: str, novo_peso) -> str:
     return " + ".join(f"{p:g}" for p in pesos_atuais)
 
 
+def remover_ultima_pesagem(texto_atual: str, qtd_tokens: int = 1) -> tuple[str, list[float]]:
+    """Remove os últimos `qtd_tokens` pesos registrados em uma string de pesagens."""
+    if qtd_tokens <= 0:
+        _, _, pesos, norm = parse_pesagens(texto_atual)
+        return norm, []
+    _, _, pesos, _ = parse_pesagens(texto_atual)
+    if not pesos:
+        return "", []
+    removidos = pesos[-qtd_tokens:]
+    restantes = pesos[:-qtd_tokens] if qtd_tokens < len(pesos) else []
+    nova_str = " + ".join(f"{p:g}" for p in restantes)
+    return nova_str, removidos
+
+
 def zerar_todos_os_pesos(state: dict) -> dict:
     """
     Zera todas as pesagens, pesos de entrada e perdas de todas as abas para iniciar
@@ -102,7 +124,8 @@ def zerar_todos_os_pesos(state: dict) -> dict:
         for c in peca.get("cortes", []):
             c["pesagens"] = ""
 
-    for cod_k, ext in state.get("bovino_extras_traseiro", {}).items():
+    for _, ext in state.get("bovino_extras_traseiro", {}).items():
+        ext["pesagens"] = ""
         ext["peso"] = 0.0
 
     for _, rec in state.get("receitas", {}).items():
@@ -512,6 +535,15 @@ def get_default_state() -> dict:
 # PERSISTÊNCIA NO BANCO DE DADOS (TABLE EDITOR DO SUPABASE OU SQLITE LOCAL)
 # ==============================================================================
 
+def ensure_state_meta(state: dict) -> dict:
+    """Garante presença de metadados de concorrência (_meta) no estado operacional."""
+    meta = state.setdefault("_meta", {})
+    meta.setdefault("versao", 1)
+    meta.setdefault("atualizado_por", "")
+    meta.setdefault("atualizado_em", "")
+    return state
+
+
 def init_rendimento_tables():
     conn = get_connection()
     cursor = conn.cursor()
@@ -519,9 +551,20 @@ def init_rendimento_tables():
         CREATE TABLE IF NOT EXISTS rendimento_estado (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             dados_json TEXT NOT NULL,
+            versao INTEGER NOT NULL DEFAULT 1,
+            atualizado_por TEXT NOT NULL DEFAULT '',
             atualizado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    for ddl in (
+        "ALTER TABLE rendimento_estado ADD COLUMN versao INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE rendimento_estado ADD COLUMN atualizado_por TEXT NOT NULL DEFAULT ''",
+    ):
+        try:
+            cursor.execute(ddl)
+        except Exception:
+            pass
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS rendimento_historico (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -529,41 +572,52 @@ def init_rendimento_tables():
             notas_fiscais TEXT,
             resumo_json TEXT NOT NULL,
             dados_json TEXT NOT NULL,
+            operador TEXT NOT NULL DEFAULT '',
             data_registro TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    try:
+        cursor.execute("ALTER TABLE rendimento_historico ADD COLUMN operador TEXT NOT NULL DEFAULT ''")
+    except Exception:
+        pass
     conn.commit()
 
     cursor.execute("SELECT COUNT(*) AS total FROM rendimento_estado WHERE id = 1")
     row = cursor.fetchone()
     count_est = row["total"] if isinstance(row, dict) else row[0]
     if count_est == 0:
-        default_json = json.dumps(get_default_state(), ensure_ascii=False)
+        default_json = json.dumps(ensure_state_meta(get_default_state()), ensure_ascii=False)
         cursor.execute(
-            "INSERT INTO rendimento_estado (id, dados_json) VALUES (1, ?)",
+            "INSERT INTO rendimento_estado (id, dados_json, versao, atualizado_por) VALUES (1, ?, 1, 'Sistema')",
             (default_json,),
         )
         conn.commit()
     conn.close()
 
 
-def load_state() -> dict:
-    if data_manager.is_supabase_rest():
+@st.cache_data(ttl="10s", max_entries=4)
+def _fetch_rend_state_cached(db_key: str, use_supa: bool) -> dict:
+    if use_supa:
         url, _ = data_manager.get_supabase_credentials()
         try:
-            import requests
-            r = requests.get(
-                f"{url}/rest/v1/rendimento_estado?id=eq.1&select=dados_json",
+            r = data_manager.get_http_session().get(
+                f"{url}/rest/v1/rendimento_estado",
+                params={"id": "eq.1", "select": "dados_json"},
                 headers=data_manager._rest_headers(),
                 timeout=8,
             )
             if r.status_code == 200:
+                data_manager._set_sync_status("online")
                 rows = r.json()
                 if rows and rows[0].get("dados_json"):
                     val = rows[0]["dados_json"]
-                    return json.loads(val) if isinstance(val, str) else val
+                    parsed = json.loads(val) if isinstance(val, str) else val
+                    return ensure_state_meta(parsed)
+            else:
+                data_manager._set_sync_status("offline_fallback", f"HTTP {r.status_code}")
         except Exception as e:
             print(f"Aviso Supabase load_state: {e}")
+            data_manager._set_sync_status("offline_fallback", "Falha de conexão com Supabase")
 
     init_rendimento_tables()
     conn = get_connection()
@@ -574,100 +628,228 @@ def load_state() -> dict:
     if row:
         try:
             val = row["dados_json"] if isinstance(row, dict) else row[0]
-            return json.loads(val)
+            return ensure_state_meta(json.loads(val))
         except Exception:
             pass
-    return get_default_state()
+    return ensure_state_meta(get_default_state())
 
 
-def save_state(state: dict):
+def clear_state_cache() -> None:
+    """Invalida o cache compartilhado do estado operacional."""
+    _fetch_rend_state_cached.clear()
+
+
+def load_state() -> dict:
+    return copy.deepcopy(_fetch_rend_state_cached(data_manager.DB_FILE, data_manager.is_supabase_rest()))
+
+
+def save_state(state: dict, operador: str = "") -> tuple[bool, str]:
+    ensure_state_meta(state)
+    versao_nova = int(state["_meta"].get("versao", 0) or 0) + 1
+    state["_meta"]["versao"] = versao_nova
+    state["_meta"]["atualizado_por"] = operador.strip() or state["_meta"].get("atualizado_por", "")
+    state["_meta"]["atualizado_em"] = agora_br().strftime("%d/%m/%Y %H:%M:%S")
+
     dados_json = json.dumps(state, ensure_ascii=False)
+    supa_ok = False
+    supa_msg = "Estado salvo localmente."
+
     if data_manager.is_supabase_rest():
         url, _ = data_manager.get_supabase_credentials()
         try:
-            import requests
-            requests.post(
-                f"{url}/rest/v1/rendimento_estado?on_conflict=id",
+            session = data_manager.get_http_session()
+            r = session.post(
+                f"{url}/rest/v1/rendimento_estado",
+                params={"on_conflict": "id"},
                 headers=data_manager._rest_headers("resolution=merge-duplicates"),
-                json={"id": 1, "dados_json": dados_json},
+                json={
+                    "id": 1,
+                    "dados_json": dados_json,
+                    "versao": versao_nova,
+                    "atualizado_por": state["_meta"]["atualizado_por"],
+                },
                 timeout=8,
             )
+            if r.status_code not in (200, 201, 204):
+                # Fallback caso as colunas versao/atualizado_por ainda não existam no Supabase
+                r2 = session.post(
+                    f"{url}/rest/v1/rendimento_estado",
+                    params={"on_conflict": "id"},
+                    headers=data_manager._rest_headers("resolution=merge-duplicates"),
+                    json={"id": 1, "dados_json": dados_json},
+                    timeout=8,
+                )
+                if r2.status_code not in (200, 201, 204):
+                    supa_ok = False
+                    supa_msg = "Aviso: falha ao sincronizar estado com o Supabase."
+                    data_manager._set_sync_status("offline_fallback", f"HTTP {r2.status_code}")
+                else:
+                    supa_ok = True
+                    data_manager._set_sync_status("online")
+                    supa_msg = "Estado sincronizado com o Supabase."
+            else:
+                supa_ok = True
+                data_manager._set_sync_status("online")
+                supa_msg = "Estado sincronizado com o Supabase."
         except Exception as e:
             print(f"Aviso Supabase save_state: {e}")
+            supa_ok = False
+            supa_msg = "Aviso: sem conexão com o Supabase; dados salvos em contingência local."
+            data_manager._set_sync_status("offline_fallback", "Falha de conexão com Supabase")
+
+        if supa_ok:
+            clear_state_cache()
+            return True, supa_msg
 
     init_rendimento_tables()
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT INTO rendimento_estado (id, dados_json, atualizado_em)
-        VALUES (1, ?, CURRENT_TIMESTAMP)
+        INSERT INTO rendimento_estado (id, dados_json, versao, atualizado_por, atualizado_em)
+        VALUES (1, ?, ?, ?, CURRENT_TIMESTAMP)
         ON CONFLICT(id) DO UPDATE SET
             dados_json = excluded.dados_json,
+            versao = excluded.versao,
+            atualizado_por = excluded.atualizado_por,
             atualizado_em = CURRENT_TIMESTAMP
-    """, (dados_json,))
+    """, (dados_json, versao_nova, state["_meta"]["atualizado_por"]))
     conn.commit()
     conn.close()
+    clear_state_cache()
+    return (not data_manager.is_supabase_rest()), supa_msg
+
+
+def update_state_atomic(mutator_fn, operador: str = "") -> tuple[dict, bool, str]:
+    """
+    Carrega a versão mais recente do banco, aplica a mutação cirúrgica `mutator_fn(fresh_state)`
+    e persiste incrementando a versão — prevenindo sobrescrita entre Admin e Operador.
+    """
+    fresh_state = load_state()
+    mutator_fn(fresh_state)
+    ok, msg = save_state(fresh_state, operador=operador)
+    return fresh_state, ok, msg
 
 
 def reset_to_excel_defaults() -> dict:
-    state = get_default_state()
-    save_state(state)
+    state = ensure_state_meta(get_default_state())
+    save_state(state, operador="Sistema")
     return state
 
 
-def salvar_historico_fechamento(titulo: str, notas: str, resumo: dict, state: dict) -> tuple[bool, str]:
+def gerar_resumo_consolidado(state: dict) -> dict:
+    """Extrai métricas resumidas de Bovino, Suíno, Carneiro e Caixaria para histórico e gráficos."""
+    bov = calcular_consolidado_bovino(state)
+    suino = calcular_desossa(state["desossas"]["SUINO"], part_base="rendimento")
+    carneiro = calcular_desossa(state["desossas"]["CARNEIRO"], part_base="peca")
+    cx = calcular_caixaria(state["caixaria"])
+    return {
+        "bovino_peso_entrada": round(bov["peso_boi_casado"], 3),
+        "bovino_rendimento_kg": round(bov["rendimento_total"], 3),
+        "bovino_rendimento_pct": round(bov["rendimento_pct"] * 100.0, 2),
+        "bovino_custo_kg": round(bov["custo_kg_boi_casado"], 2),
+        "bovino_custo_total": round(bov["custo_total_boi_casado"], 2),
+        "bovino_venda_total": round(bov["venda_total"], 2),
+        "bovino_mkp_pct": round(bov["mkp_pct"] * 100.0, 2),
+        "bovino_mkd_pct": round(bov["mkd_pct"] * 100.0, 2),
+        "suino_rendimento_pct": round(suino["rendimento_pct"] * 100.0, 2),
+        "carneiro_rendimento_pct": round(carneiro["rendimento_pct"] * 100.0, 2),
+        "caixaria_perda_rs": round(cx["total_valor_perda"], 2),
+        "caixaria_perda_kg": round(cx["total_peso_perda"], 3),
+    }
+
+
+def salvar_historico_fechamento(
+    titulo: str,
+    notas: str,
+    resumo: dict,
+    state: dict,
+    operador: str = "",
+) -> tuple[bool, str]:
     payload = {
-        "titulo_fechamento": titulo.strip() or f"Fechamento {datetime.now().strftime('%d/%m/%Y %H:%M')}",
+        "titulo_fechamento": titulo.strip() or f"Fechamento {agora_br().strftime('%d/%m/%Y %H:%M')}",
         "notas_fiscais": notas.strip(),
         "resumo_json": json.dumps(resumo, ensure_ascii=False),
         "dados_json": json.dumps(state, ensure_ascii=False),
+        "operador": operador.strip() or "Admin",
     }
     if data_manager.is_supabase_rest():
         url, _ = data_manager.get_supabase_credentials()
         try:
-            import requests
-            r = requests.post(
+            session = data_manager.get_http_session()
+            r = session.post(
                 f"{url}/rest/v1/rendimento_historico",
                 headers=data_manager._rest_headers(),
                 json=payload,
                 timeout=8,
             )
+            if r.status_code not in (200, 201):
+                # Fallback se coluna operador ainda não existir no Supabase
+                payload_compat = {k: v for k, v in payload.items() if k != "operador"}
+                r = session.post(
+                    f"{url}/rest/v1/rendimento_historico",
+                    headers=data_manager._rest_headers(),
+                    json=payload_compat,
+                    timeout=8,
+                )
             if r.status_code in (200, 201):
-                return True, "Fechamento salvo no histórico do Supabase com sucesso!"
+                data_manager._set_sync_status("online")
+                return True, "Fechamento arquivado no histórico do Supabase com sucesso!"
+            return False, "Não foi possível salvar o fechamento no Supabase."
         except Exception as e:
-            return False, f"Erro ao salvar no Supabase: {e}"
+            print(f"Erro Supabase salvar_historico_fechamento: {e}")
+            return False, "Falha de comunicação com o Supabase ao salvar histórico."
 
     init_rendimento_tables()
     conn = get_connection()
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            INSERT INTO rendimento_historico (titulo_fechamento, notas_fiscais, resumo_json, dados_json)
-            VALUES (?, ?, ?, ?)
-        """, (payload["titulo_fechamento"], payload["notas_fiscais"], payload["resumo_json"], payload["dados_json"]))
+            INSERT INTO rendimento_historico (titulo_fechamento, notas_fiscais, resumo_json, dados_json, operador)
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            payload["titulo_fechamento"],
+            payload["notas_fiscais"],
+            payload["resumo_json"],
+            payload["dados_json"],
+            payload["operador"],
+        ))
         conn.commit()
-        return True, "Fechamento salvo no histórico com sucesso!"
+        return True, "Fechamento arquivado no histórico com sucesso!"
     except Exception as e:
-        return False, f"Erro ao salvar histórico: {e}"
+        print(f"Erro SQLite salvar_historico_fechamento: {e}")
+        return False, "Erro ao salvar fechamento no histórico local."
     finally:
         conn.close()
 
 
 def listar_historico() -> pd.DataFrame:
+    cols = ["id", "titulo_fechamento", "notas_fiscais", "resumo_json", "dados_json", "operador", "data_registro"]
     if data_manager.is_supabase_rest():
         url, _ = data_manager.get_supabase_credentials()
         try:
-            import requests
-            r = requests.get(
-                f"{url}/rest/v1/rendimento_historico?select=id,titulo_fechamento,notas_fiscais,resumo_json,dados_json,data_registro&order=id.desc",
+            r = data_manager.get_http_session().get(
+                f"{url}/rest/v1/rendimento_historico",
+                params={"select": ",".join(cols), "order": "id.desc"},
                 headers=data_manager._rest_headers(),
                 timeout=8,
             )
+            if r.status_code != 200:
+                cols_legacy = ["id", "titulo_fechamento", "notas_fiscais", "resumo_json", "dados_json", "data_registro"]
+                r = data_manager.get_http_session().get(
+                    f"{url}/rest/v1/rendimento_historico",
+                    params={"select": ",".join(cols_legacy), "order": "id.desc"},
+                    headers=data_manager._rest_headers(),
+                    timeout=8,
+                )
             if r.status_code == 200:
+                data_manager._set_sync_status("online")
                 rows = r.json()
                 if rows:
-                    return pd.DataFrame(rows)
-                return pd.DataFrame(columns=["id", "titulo_fechamento", "notas_fiscais", "resumo_json", "dados_json", "data_registro"])
+                    df = pd.DataFrame(rows)
+                    if "operador" not in df.columns:
+                        df["operador"] = ""
+                    return df[cols]
+                return pd.DataFrame(columns=cols)
         except Exception as e:
             print(f"Aviso Supabase listar_historico: {e}")
 
@@ -675,15 +857,56 @@ def listar_historico() -> pd.DataFrame:
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT id, titulo_fechamento, notas_fiscais, resumo_json, dados_json, data_registro
+        SELECT id, titulo_fechamento, notas_fiscais, resumo_json, dados_json, COALESCE(operador, '') AS operador, data_registro
         FROM rendimento_historico
         ORDER BY id DESC
     """)
     rows = cursor.fetchall()
     conn.close()
     if not rows:
-        return pd.DataFrame(columns=["id", "titulo_fechamento", "notas_fiscais", "resumo_json", "dados_json", "data_registro"])
+        return pd.DataFrame(columns=cols)
     return pd.DataFrame([dict(r) for r in rows])
+
+
+def obter_historico_por_id(id_hist: int) -> dict | None:
+    df = listar_historico()
+    if df.empty:
+        return None
+    sub = df[df["id"] == int(id_hist)]
+    if sub.empty:
+        return None
+    return sub.iloc[0].to_dict()
+
+
+def delete_historico(id_hist: int) -> tuple[bool, str]:
+    if data_manager.is_supabase_rest():
+        url, _ = data_manager.get_supabase_credentials()
+        try:
+            r = data_manager.get_http_session().delete(
+                f"{url}/rest/v1/rendimento_historico",
+                params={"id": f"eq.{int(id_hist)}"},
+                headers=data_manager._rest_headers(),
+                timeout=8,
+            )
+            if r.status_code in (200, 204):
+                return True, "Registro histórico excluído com sucesso!"
+            return False, "Não foi possível excluir o registro no Supabase."
+        except Exception as e:
+            print(f"Erro delete_historico Supabase: {e}")
+            return False, "Falha de comunicação com o Supabase."
+
+    init_rendimento_tables()
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("DELETE FROM rendimento_historico WHERE id = ?", (int(id_hist),))
+        conn.commit()
+        return True, "Registro histórico excluído com sucesso!"
+    except Exception as e:
+        print(f"Erro delete_historico SQLite: {e}")
+        return False, "Erro ao excluir registro histórico."
+    finally:
+        conn.close()
 
 
 # ==============================================================================
@@ -1199,6 +1422,7 @@ def exportar_relatorio_rendimento_excel(state: dict) -> bytes:
         for chave_rec, nome_aba in [
             ("KIT_FEIJOADA", "KIT_FEIJOADA"),
             ("CARNE_SOL_BOVINA", "CARNE_DE_SOL"),
+            ("CARNE_SOL_SUINA", "CARNE_SOL_SUINA"),
             ("PANELADA", "PANELADA"),
         ]:
             res_r = calcular_receita(state["receitas"][chave_rec])

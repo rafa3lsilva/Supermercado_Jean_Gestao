@@ -1,0 +1,131 @@
+"""Testes headless de interface (AppTest) para RBAC, navegação e fluxos operacionais."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from streamlit.testing.v1 import AppTest
+
+from core import auth
+
+
+class TestAppFlows(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmpdir = tempfile.TemporaryDirectory()
+        cls._db_path = os.path.join(cls._tmpdir.name, "apptest.db")
+        cls._admin_pw = "AdminTest#2026"
+        cls._oper_pw = "OperTest#2026"
+        cls._env_patch = patch.dict(
+            os.environ,
+            {
+                "DISABLE_SUPABASE": "1",
+                "ADMIN_PASSWORD_HASH": auth.hash_password(cls._admin_pw, iterations=10_000),
+                "OPERADOR_PASSWORD_HASH": auth.hash_password(cls._oper_pw, iterations=10_000),
+                "ADMIN_PASSWORD": "",
+                "APP_PASSWORD": "",
+                "OPERADOR_PASSWORD": "",
+            },
+            clear=False,
+        )
+        cls._env_patch.start()
+
+        import data_manager
+        import rendimento_engine as reng
+
+        cls._orig_dm_db = data_manager.DB_FILE
+        cls._orig_re_db = reng.DB_FILE
+        data_manager.DB_FILE = cls._db_path
+        reng.DB_FILE = cls._db_path
+        data_manager.clear_caches()
+        reng.clear_state_cache()
+        data_manager.init_db()
+        reng.init_rendimento_tables()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        import data_manager
+        import rendimento_engine as reng
+
+        data_manager.DB_FILE = cls._orig_dm_db
+        reng.DB_FILE = cls._orig_re_db
+        data_manager.clear_caches()
+        reng.clear_state_cache()
+        cls._env_patch.stop()
+        cls._tmpdir.cleanup()
+
+    def _login(self, role_label: str, senha: str) -> AppTest:
+        at = AppTest.from_file("../app.py", default_timeout=15).run(timeout=15)
+        self.assertFalse(at.exception)
+        at.get("segmented_control")[0].set_value(role_label)
+        at.text_input(key="login_senha_in").set_value(senha)
+        at.form_submit_button[0].click().run(timeout=15)
+        self.assertFalse(at.exception)
+        return at
+
+    def test_login_invalido_bloqueia_acesso(self) -> None:
+        at = AppTest.from_file("../app.py", default_timeout=15).run(timeout=15)
+        at.text_input(key="login_senha_in").set_value("senha_errada")
+        at.form_submit_button[0].click().run(timeout=15)
+        self.assertFalse(at.exception)
+        self.assertTrue(at.error)
+        self.assertFalse(at.session_state["autenticado"])
+
+    def test_operador_nao_ve_financeiro_nem_paginas_admin(self) -> None:
+        at = self._login("Balança / Açougue (Operador)", self._oper_pw)
+        self.assertEqual(at.session_state["perfil_logado"], "operador")
+
+        # Verifica que não há cifrões nem indicadores financeiros na página Desossa (Consolidada e Peça)
+        html_txt = "\n".join(el.value for el in at.html)
+        self.assertNotIn("R$", html_txt)
+        self.assertNotIn("Markup", html_txt)
+        self.assertNotIn("Receita Projetada", html_txt)
+
+        # Caixaria acessível e sem valores financeiros
+        at.switch_page("app_pages/caixaria.py").run(timeout=15)
+        self.assertFalse(at.exception)
+        html_cx = "\n".join(el.value for el in at.html)
+        self.assertNotIn("R$", html_cx)
+
+        # Páginas administrativas não registradas para Operador
+        for restrita in [
+            "app_pages/catalogo_produtos.py",
+            "app_pages/notas_perda.py",
+            "app_pages/backup_seguranca.py",
+        ]:
+            with self.assertRaises(ValueError):
+                at.switch_page(restrita)
+
+    def test_admin_acessa_todas_as_8_paginas_e_lanca_com_undo(self) -> None:
+        at = self._login("Gerência (Admin)", self._admin_pw)
+        self.assertEqual(at.session_state["perfil_logado"], "admin")
+
+        # Seleciona Dianteiro e testa lançamento de peso + Desfazer
+        at.get("segmented_control")[0].set_value("Dianteiro (Boi Casado)").run(timeout=15)
+        self.assertFalse(at.exception)
+        at.text_input(key="bip_in_DIANTEIRO").set_value("1,234")
+        at.form_submit_button[0].click().run(timeout=15)
+        self.assertFalse(at.exception)
+        self.assertTrue(at.button(key="btn_undo_DIANTEIRO"))
+        at.button(key="btn_undo_DIANTEIRO").click().run(timeout=15)
+        self.assertFalse(at.exception)
+
+        # Navega pelas demais 7 páginas do Admin garantindo renderização sem exceções
+        for page_path in [
+            "app_pages/caixaria.py",
+            "app_pages/calculadora_pm.py",
+            "app_pages/catalogo_produtos.py",
+            "app_pages/nota_fiscal.py",
+            "app_pages/notas_perda.py",
+            "app_pages/historico_analytics.py",
+            "app_pages/backup_seguranca.py",
+        ]:
+            at.switch_page(page_path).run(timeout=15)
+            self.assertFalse(at.exception, msg=f"Exceção na página {page_path}: {at.exception}")
+
+
+if __name__ == "__main__":
+    unittest.main()
