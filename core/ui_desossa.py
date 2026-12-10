@@ -25,15 +25,21 @@ def _render_feedback(chave: str) -> None:
         st.warning(fb["msg"])
 
 
-def _render_alertas_quebra(calc: dict) -> None:
+def _render_alertas_quebra(calc: dict, lote_em_andamento: bool = False) -> None:
     if calc["peso_peca"] <= 0:
         return
     if calc["perda_verificada"] < -0.05:
         st.error(
             f"A soma dos cortes + descarte ({calc['rendimento_total'] + calc['perda_apontada']:,.3f} kg) "
             f"ultrapassou o peso de entrada ({calc['peso_peca']:,.3f} kg) em "
-            f"{abs(calc['perda_verificada']):,.3f} kg. Verifique se há pesagem duplicada ou erro no peso da peça.",
+            f"{abs(calc['perda_verificada']):,.3f} kg. Verifique se há pesagem duplicada ou pesagens de um lote anterior.",
             title="Quebra operacional negativa detectada",
+        )
+    elif lote_em_andamento and calc["perda_verificada"] > 0.05:
+        st.info(
+            f"Lote em andamento na banca: restam **{calc['perda_verificada']:,.3f} kg** a apontar entre cortes e limpeza "
+            f"(apontado até agora: {calc['rendimento_total'] + calc['perda_apontada']:,.3f} kg de {calc['peso_peca']:,.3f} kg).",
+            title="Pesagem em andamento",
         )
     elif calc["perda_verificada_pct"] > 0.025:
         st.warning(
@@ -44,7 +50,11 @@ def _render_alertas_quebra(calc: dict) -> None:
 
 
 @st.fragment
-def render_painel_desossa(chave_desossa: str, part_base: str = "rendimento") -> None:
+def render_painel_desossa(
+    chave_desossa: str,
+    part_base: str = "rendimento",
+    gerenciado_por_nfs: bool = False,
+) -> None:
     """Painel completo de uma peça de desossa isolado em fragmento com suporte a RBAC e Undo."""
     admin = auth.is_admin()
     operador = auth.current_operator()
@@ -55,6 +65,13 @@ def render_painel_desossa(chave_desossa: str, part_base: str = "rendimento") -> 
     # 1. Cabeçalho Editável da Carcaça / Peça
     with st.container(border=True):
         st.markdown(f"##### Parâmetros de Entrada do Lote — **{dados_peca['titulo']}**")
+        if gerenciado_por_nfs:
+            st.caption(
+                "Peso de entrada, custo de aquisição e notas fiscais estão sincronizados automaticamente com a aba "
+                "'1. Entrada de NFs & Pré-Rendimento ERP'. Informe abaixo apenas o Descarte / Limpeza apontado na banca."
+                if admin
+                else "Peso de entrada e notas fiscais controlados pelo lote de NFs da gerência. Registre abaixo a limpeza e os cortes na balança."
+            )
         if admin:
             c1, c2, c3, c4, c5 = st.columns([3, 2, 3, 2, 2], vertical_alignment="bottom")
         else:
@@ -69,6 +86,7 @@ def render_painel_desossa(chave_desossa: str, part_base: str = "rendimento") -> 
                 key=f"peso_peca_{chave_desossa}",
                 placeholder="Ex: 527,40 + 478,00",
                 help="Informe o peso total ou múltiplos lotes separados por espaço ou +",
+                disabled=gerenciado_por_nfs,
             )
 
         if admin and c2 is not None:
@@ -82,6 +100,7 @@ def render_painel_desossa(chave_desossa: str, part_base: str = "rendimento") -> 
                     format="%.2f",
                     placeholder="Ex: 24,12",
                     key=f"custo_kg_{chave_desossa}",
+                    disabled=gerenciado_por_nfs,
                 )
                 novo_custo_kg = float(novo_custo_kg_in or 0.0)
         else:
@@ -102,6 +121,7 @@ def render_painel_desossa(chave_desossa: str, part_base: str = "rendimento") -> 
                 value=str(dados_peca.get("notas", "")),
                 key=f"notas_{chave_desossa}",
                 placeholder="Ex: 16774",
+                disabled=gerenciado_por_nfs,
             )
 
         if admin and c5 is not None:
@@ -152,18 +172,19 @@ def render_painel_desossa(chave_desossa: str, part_base: str = "rendimento") -> 
                     )
 
         if (
-            novo_peso_str != dados_peca.get("peso_peca_str")
-            or (admin and abs(novo_custo_kg - float(dados_peca.get("custo_kg", 0.0))) > 1e-4)
+            (not gerenciado_por_nfs and novo_peso_str != dados_peca.get("peso_peca_str"))
+            or (not gerenciado_por_nfs and admin and abs(novo_custo_kg - float(dados_peca.get("custo_kg", 0.0))) > 1e-4)
             or nova_perda_str != dados_peca.get("perda_apontada_str")
-            or novas_notas != dados_peca.get("notas")
+            or (not gerenciado_por_nfs and novas_notas != dados_peca.get("notas"))
         ):
             def _mut_cabecalho(s: dict) -> None:
                 p = s["desossas"][chave_desossa]
-                p["peso_peca_str"] = novo_peso_str
-                if admin:
-                    p["custo_kg"] = novo_custo_kg
+                if not gerenciado_por_nfs:
+                    p["peso_peca_str"] = novo_peso_str
+                    if admin:
+                        p["custo_kg"] = novo_custo_kg
+                    p["notas"] = novas_notas
                 p["perda_apontada_str"] = nova_perda_str
-                p["notas"] = novas_notas
 
             fresh, ok, msg = reng.update_state_atomic(_mut_cabecalho, operador=operador)
             st.session_state.rend_state = fresh
@@ -249,7 +270,8 @@ def render_painel_desossa(chave_desossa: str, part_base: str = "rendimento") -> 
                 value_color=cor_verif,
             )
 
-    _render_alertas_quebra(calc)
+    lote_ativo = bool(gerenciado_por_nfs and dados_peca.get("lote_status") == "em_andamento")
+    _render_alertas_quebra(calc, lote_em_andamento=lote_ativo)
 
     # 3. Lançador Rápido de Balança (PDV) + Botão Desfazer
     opcoes_cortes = [f"{c['codigo']} - {c['corte']}" for c in dados_peca["cortes"]]

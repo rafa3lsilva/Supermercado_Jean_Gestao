@@ -116,6 +116,12 @@ paginas_operacao = [
         help="Apontamento de desossa bovina, suína, ovina, receitas e miúdos.",
     ),
     st.Page(
+        "app_pages/ponta_agulha.py",
+        title="Gestão Ponta de Agulha",
+        icon=":material/content_cut:",
+        help="Pré-rendimento por NF, apontamento de banca e reconciliação ERP da Ponta de Agulha.",
+    ),
+    st.Page(
         "app_pages/caixaria.py",
         title="Gestão de Caixaria",
         icon=":material/inventory_2:",

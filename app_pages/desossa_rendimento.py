@@ -61,18 +61,19 @@ with fluxo_acougue[0]:
         "Visão Consolidada",
         "Dianteiro (Boi Casado)",
         "Traseiro (Boi Casado)",
-        "Ponta de Agulha (Boi Casado)",
         "Dianteiro Masterboi",
-        "Ponta de Agulha Masterboi",
     ]
+    sub_bov_default = st.session_state.get("seg_bov_sel", "Visão Consolidada")
+    if sub_bov_default not in opcoes_bov:
+        sub_bov_default = "Visão Consolidada"
     sub_bov_raw = st.segmented_control(
         "Selecione a Operação Bovina:",
         options=opcoes_bov,
-        default=st.session_state.get("seg_bov_sel", "Visão Consolidada"),
+        default=sub_bov_default,
         key="seg_bov_ctl",
         width="stretch",
     )
-    sub_bov = sub_bov_raw or st.session_state.get("seg_bov_sel", "Visão Consolidada")
+    sub_bov = sub_bov_raw or sub_bov_default
     st.session_state["seg_bov_sel"] = sub_bov
 
     if sub_bov == "Visão Consolidada":
@@ -154,7 +155,19 @@ with fluxo_acougue[0]:
                 )
 
         st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
-        col_bov_t, col_bov_z = st.columns([7, 3], vertical_alignment="center")
+        if admin and (bov.get("pa_boi_em_pre_rendimento") or bov.get("pa_mb_em_pre_rendimento")):
+            fontes_pre = []
+            if bov.get("pa_boi_em_pre_rendimento"):
+                fontes_pre.append("Ponta de Agulha (Boi Casado)")
+            if bov.get("pa_mb_em_pre_rendimento"):
+                fontes_pre.append("P. A. Masterboi")
+            st.info(
+                f"Os custos e volumes de **{' e '.join(fontes_pre)}** nesta consolidação estão usando o **Pré-Rendimento Ativo** "
+                "enquanto o lote segue em andamento na banca. Ao concluir o ciclo em **Gestão Ponta de Agulha**, o valor passa para o Real.",
+                title="Proteção de Pré-Rendimento ativa",
+            )
+
+        col_bov_t, col_bov_pa, col_bov_z = st.columns([6, 2, 2], vertical_alignment="center")
         with col_bov_t:
             st.markdown(
                 "##### Matriz Consolidada por Corte (Boi Casado + Masterboi & Caixas)"
@@ -165,6 +178,14 @@ with fluxo_acougue[0]:
                 "Consolida automaticamente o Boi Casado com os lotes Masterboi. "
                 "Nos cortes exclusivos de Traseiro é possível informar pesos adicionais em caixa."
             )
+        with col_bov_pa:
+            if st.button(
+                "Gestão Ponta de Agulha",
+                icon=":material/content_cut:",
+                width="stretch",
+                key="btn_go_pa_page",
+            ):
+                st.switch_page("app_pages/ponta_agulha.py")
         with col_bov_z:
             if admin:
                 if st.button(
@@ -319,12 +340,8 @@ with fluxo_acougue[0]:
         ui_desossa.render_painel_desossa("DIANTEIRO", part_base="peca")
     elif sub_bov == "Traseiro (Boi Casado)":
         ui_desossa.render_painel_desossa("TRASEIRO", part_base="rendimento")
-    elif sub_bov == "Ponta de Agulha (Boi Casado)":
-        ui_desossa.render_painel_desossa("PONTA_AGULHA", part_base="rendimento")
     elif sub_bov == "Dianteiro Masterboi":
         ui_desossa.render_painel_desossa("DIANTEIRO_MASTERBOI", part_base="peca")
-    elif sub_bov == "Ponta de Agulha Masterboi":
-        ui_desossa.render_painel_desossa("PA_MASTERBOI", part_base="rendimento")
 
 # ------------------------------------------------------------------------------
 # FLUXO 2: SUÍNO & CARNEIRO

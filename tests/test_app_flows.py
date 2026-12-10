@@ -84,6 +84,14 @@ class TestAppFlows(unittest.TestCase):
         self.assertNotIn("Markup", html_txt)
         self.assertNotIn("Receita Projetada", html_txt)
 
+        # Ponta de Agulha acessível ao Operador e sem nenhum valor financeiro
+        at.switch_page("app_pages/ponta_agulha.py").run(timeout=15)
+        self.assertFalse(at.exception)
+        html_pa = "\n".join(el.value for el in at.html)
+        self.assertNotIn("R$", html_pa)
+        self.assertNotIn("Markup", html_pa)
+        self.assertNotIn("Receita Projetada", html_pa)
+
         # Caixaria acessível e sem valores financeiros
         at.switch_page("app_pages/caixaria.py").run(timeout=15)
         self.assertFalse(at.exception)
@@ -113,8 +121,9 @@ class TestAppFlows(unittest.TestCase):
         at.button(key="btn_undo_DIANTEIRO").click().run(timeout=15)
         self.assertFalse(at.exception)
 
-        # Navega pelas demais 7 páginas do Admin garantindo renderização sem exceções
+        # Navega pelas demais 8 páginas do Admin (incluindo Gestão Ponta de Agulha) garantindo renderização sem exceções
         for page_path in [
+            "app_pages/ponta_agulha.py",
             "app_pages/caixaria.py",
             "app_pages/calculadora_pm.py",
             "app_pages/catalogo_produtos.py",
@@ -125,6 +134,20 @@ class TestAppFlows(unittest.TestCase):
         ]:
             at.switch_page(page_path).run(timeout=15)
             self.assertFalse(at.exception, msg=f"Exceção na página {page_path}: {at.exception}")
+
+    def test_admin_cadastra_nf_pre_rendimento_ponta_agulha(self) -> None:
+        at = self._login("Gerência (Admin)", self._admin_pw)
+        at.switch_page("app_pages/ponta_agulha.py").run(timeout=15)
+        self.assertFalse(at.exception)
+
+        at.text_input(key="pa_nf_num_PA_MASTERBOI").set_value("NF-99001")
+        at.number_input(key="pa_nf_peso_PA_MASTERBOI").set_value(406.86)
+        at.number_input(key="pa_nf_custo_PA_MASTERBOI").set_value(20.98)
+        at.form_submit_button[0].click().run(timeout=15)
+        self.assertFalse(at.exception)
+
+        nfs = at.session_state["rend_state"]["desossas"]["PA_MASTERBOI"]["nfs_ciclo"]
+        self.assertTrue(any(nf["numero_nf"] == "NF-99001" for nf in nfs))
 
 
 if __name__ == "__main__":

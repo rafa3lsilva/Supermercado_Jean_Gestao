@@ -256,6 +256,49 @@ def preparar_dados_da_caixaria(rend_state: dict[str, Any]) -> tuple[pd.DataFrame
     return out_df, stats
 
 
+def preparar_dados_reconciliacao_pa(itens_payload: list[dict[str, Any]] | None) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Converte itens de quebra residual vindos da Reconciliação de Ponta de Agulha para o Fracionador."""
+    registros: list[dict[str, Any]] = []
+    lista = itens_payload if isinstance(itens_payload, list) else []
+    for item in lista:
+        cod = parse_codigo_seguro(item.get("codigo"))
+        qtd = parse_decimal_br(item.get("quantidade"))
+        custo = parse_decimal_br(item.get("custo"))
+        if cod is None or qtd is None or custo is None or qtd <= 0 or custo <= 0:
+            continue
+        unid = str(item.get("unidade", "KG") or "KG").strip().upper()
+        desc = str(item.get("descricao", "") or "").strip()
+        qtd_dec = qtd.quantize(Decimal("0.001")) if eh_unidade_peso(unid) else qtd
+        custo_dec = custo.quantize(Decimal("0.01"))
+        registros.append(
+            {
+                "codigo": cod,
+                "descricao": desc,
+                "unidade": unid,
+                "quantidade_disponivel": qtd_dec,
+                "custo": custo_dec,
+                "valor_disponivel": (qtd_dec * custo_dec).quantize(Decimal("0.01")),
+            }
+        )
+
+    out_cols = [
+        "codigo",
+        "descricao",
+        "unidade",
+        "quantidade_disponivel",
+        "custo",
+        "valor_disponivel",
+    ]
+    out_df = pd.DataFrame(registros, columns=out_cols)
+    valor_total = sum((r["valor_disponivel"] for r in registros), Decimal("0.00"))
+    stats = {
+        "total_linhas": len(lista),
+        "validos": len(registros),
+        "valor_total_disponivel": float(valor_total),
+    }
+    return out_df, stats
+
+
 def fracionar_notas_perda(
     dados: pd.DataFrame,
     valor_nota: float | Decimal,

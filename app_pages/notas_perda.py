@@ -32,15 +32,26 @@ tab_frac, tab_2col, tab_unif = st.tabs(
 # ------------------------------------------------------------------------------
 with tab_frac:
     veio_caixaria = bool(st.session_state.pop("np_importar_caixaria", False))
-    default_origem = (
-        "Importar Perdas da Caixaria (1 clique)"
-        if veio_caixaria
-        else st.session_state.get("np_origem_sel", "Upload de Planilha (.xlsx / .xls)")
-    )
+    veio_pa = bool(st.session_state.pop("np_importar_reconciliacao_pa", False))
+    tem_payload_pa = bool(st.session_state.get("np_reconciliacao_pa_payload"))
+
+    opcoes_origem = [
+        "Upload de Planilha (.xlsx / .xls)",
+        "Importar Perdas da Caixaria (1 clique)",
+        "Importar Quebra Residual — Ponta de Agulha (1 clique)",
+    ]
+    if veio_pa:
+        default_origem = "Importar Quebra Residual — Ponta de Agulha (1 clique)"
+    elif veio_caixaria:
+        default_origem = "Importar Perdas da Caixaria (1 clique)"
+    else:
+        default_origem = st.session_state.get("np_origem_sel", opcoes_origem[0])
+        if default_origem not in opcoes_origem:
+            default_origem = opcoes_origem[0]
 
     origem_raw = st.segmented_control(
         "Fonte dos itens de perda:",
-        options=["Upload de Planilha (.xlsx / .xls)", "Importar Perdas da Caixaria (1 clique)"],
+        options=opcoes_origem,
         default=default_origem,
         key="np_origem_ctl",
         width="stretch",
@@ -52,7 +63,23 @@ with tab_frac:
     stats_prep: dict = {}
     origem_tag = "Planilha"
 
-    if "Caixaria" in origem_sel:
+    if "Ponta de Agulha" in origem_sel:
+        origem_tag = "Reconciliação Ponta de Agulha"
+        payload_pa = st.session_state.get("np_reconciliacao_pa_payload", [])
+        dados_preparados, stats_prep = npe.preparar_dados_reconciliacao_pa(payload_pa)
+        if dados_preparados.empty:
+            st.info(
+                "Nenhuma quebra residual de Ponta de Agulha enviada no momento. "
+                "Acesse 'Gestão Ponta de Agulha -> 3. Fechamento, Câmara & Reconciliação ERP' e clique em 'Enviar Quebra Extra p/ Notas de Perda (.txt)'.",
+                title="Sem quebra residual pendente",
+            )
+        else:
+            st.success(
+                f"{stats_prep['validos']} item(ns) importado(s) da Reconciliação de Ponta de Agulha — "
+                f"Total disponível: R$ {stats_prep['valor_total_disponivel']:,.2f}.",
+                title="Quebra residual carregada",
+            )
+    elif "Caixaria" in origem_sel:
         origem_tag = "Caixaria"
         dados_preparados, stats_prep = npe.preparar_dados_da_caixaria(st.session_state.rend_state)
         if dados_preparados.empty:

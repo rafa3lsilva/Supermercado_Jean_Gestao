@@ -117,10 +117,14 @@ def zerar_todos_os_pesos(state: dict) -> dict:
     Zera todas as pesagens, pesos de entrada e perdas de todas as abas para iniciar
     um novo fechamento do zero, preservando os cortes cadastrados e os Preços de Venda (R$ VENDA).
     """
-    for _, peca in state.get("desossas", {}).items():
+    for chave_p, peca in state.get("desossas", {}).items():
         peca["peso_peca_str"] = ""
         peca["perda_apontada_str"] = ""
         peca["notas"] = ""
+        if chave_p in PA_CHAVES or "nfs_ciclo" in peca:
+            peca["nfs_ciclo"] = []
+            peca["saldo_camara_intacto_kg"] = 0.0
+            peca["lote_status"] = "fechado"
         for c in peca.get("cortes", []):
             c["pesagens"] = ""
 
@@ -152,8 +156,131 @@ def zerar_todos_os_pesos(state: dict) -> dict:
 # ESTADO INICIAL EXTRAÍDO FIELMENTE DE RENDIMENTO_ATUAL.xlsm
 # ==============================================================================
 
+PA_CHAVES = ("PONTA_AGULHA", "PA_MASTERBOI")
+
+DEFAULT_PRE_RENDIMENTO_PADRAO = {
+    "PONTA_AGULHA": {
+        "modo_calibragem": "auto",
+        "janela_historico": 5,
+        "indices_pct": {
+            "3366": 0.852836,
+            "6030": 0.047164,
+            "6032": 0.000000,
+            "perda_apontada": 0.074687,
+            "perda_verificada": 0.025313,
+            "quebra_total": 0.100000,
+        },
+    },
+    "PA_MASTERBOI": {
+        "modo_calibragem": "auto",
+        "janela_historico": 5,
+        "indices_pct": {
+            "3366": 0.794950,
+            "6030": 0.087794,
+            "6032": 0.007668,
+            "perda_apontada": 0.081479,
+            "perda_verificada": 0.028108,
+            "quebra_total": 0.109588,
+        },
+    },
+}
+
+
+def normalizar_indices_pre_rendimento(indices: dict | None, fallback_chave: str = "PA_MASTERBOI") -> dict[str, float]:
+    """
+    Garante que os 5 percentuais (3366, 6030, 6032, perda_apontada e perda_verificada)
+    sejam >= 0 e somem 1.0, mantendo quebra_total = perda_apontada + perda_verificada.
+    Retrocompatível com dicionários legados que informam apenas quebra_total.
+    """
+    base = DEFAULT_PRE_RENDIMENTO_PADRAO.get(fallback_chave, DEFAULT_PRE_RENDIMENTO_PADRAO["PA_MASTERBOI"])["indices_pct"]
+    src = indices if isinstance(indices, dict) else base
+
+    p_3366 = max(0.0, float(src.get("3366", 0.0) or 0.0))
+    p_6030 = max(0.0, float(src.get("6030", 0.0) or 0.0))
+    p_6032 = max(0.0, float(src.get("6032", 0.0) or 0.0))
+
+    tem_split = ("perda_apontada" in src) or ("perda_verificada" in src)
+    if tem_split:
+        p_ap = max(0.0, float(src.get("perda_apontada", 0.0) or 0.0))
+        p_ver = max(0.0, float(src.get("perda_verificada", 0.0) or 0.0))
+    else:
+        q_leg = max(0.0, float(src.get("quebra_total", 0.0) or 0.0))
+        q_base = float(base["perda_apontada"]) + float(base["perda_verificada"])
+        ratio_ap = (float(base["perda_apontada"]) / q_base) if q_base > 0 else 0.74
+        p_ap = q_leg * ratio_ap
+        p_ver = max(0.0, q_leg - p_ap)
+
+    bruto = {
+        "3366": p_3366,
+        "6030": p_6030,
+        "6032": p_6032,
+        "perda_apontada": p_ap,
+        "perda_verificada": p_ver,
+    }
+    soma = sum(bruto.values())
+    if soma <= 0:
+        return dict(base)
+    norm = {k: round(v / soma, 6) for k, v in bruto.items()}
+    norm["quebra_total"] = round(norm["perda_apontada"] + norm["perda_verificada"], 6)
+    return norm
+
+
+def _garantir_perdas_separadas_snapshot(snap: dict, indices_ref: dict) -> None:
+    """Migra snapshots legados que só possuem quebra_est_kg para separar Perda Apontada e Verificada."""
+    if not isinstance(snap, dict):
+        return
+    if "perda_apontada_est_kg" in snap and "perda_verificada_est_kg" in snap:
+        return
+    peso_bruto = float(snap.get("peso_bruto_kg", 0.0) or 0.0)
+    quebra_tot = float(snap.get("quebra_est_kg", 0.0) or 0.0)
+    q_idx = float(indices_ref.get("perda_apontada", 0.0)) + float(indices_ref.get("perda_verificada", 0.0))
+    ratio_ap = (float(indices_ref.get("perda_apontada", 0.0)) / q_idx) if q_idx > 0 else 0.74
+    p_ap = round(quebra_tot * ratio_ap, 3)
+    p_ver = round(max(0.0, quebra_tot - p_ap), 3)
+    snap["perda_apontada_est_kg"] = p_ap
+    snap["perda_apontada_est_pct"] = (p_ap / peso_bruto) if peso_bruto > 0 else 0.0
+    snap["perda_verificada_est_kg"] = p_ver
+    snap["perda_verificada_est_pct"] = (p_ver / peso_bruto) if peso_bruto > 0 else 0.0
+
+
+def ensure_pre_rendimento_schema(state: dict) -> dict:
+    """Garante de forma retrocompatível a estrutura de Pré-Rendimento e Ciclo de NFs da Ponta de Agulha."""
+    padroes = state.setdefault("pre_rendimento_padrao", {})
+    for chave_pa in PA_CHAVES:
+        cfg_def = DEFAULT_PRE_RENDIMENTO_PADRAO[chave_pa]
+        cfg = padroes.setdefault(chave_pa, copy.deepcopy(cfg_def))
+        if cfg.get("modo_calibragem") not in ("auto", "manual"):
+            cfg["modo_calibragem"] = "auto"
+        try:
+            jan = int(cfg.get("janela_historico", 5))
+        except Exception:
+            jan = 5
+        cfg["janela_historico"] = max(1, min(20, jan))
+        cfg["indices_pct"] = normalizar_indices_pre_rendimento(cfg.get("indices_pct"), fallback_chave=chave_pa)
+
+    desossas = state.get("desossas", {})
+    for chave_pa in PA_CHAVES:
+        peca = desossas.get(chave_pa)
+        if not isinstance(peca, dict):
+            continue
+        nfs = peca.setdefault("nfs_ciclo", [])
+        if not isinstance(nfs, list):
+            peca["nfs_ciclo"] = []
+        idx_ref = padroes[chave_pa]["indices_pct"]
+        for nf in peca["nfs_ciclo"]:
+            if isinstance(nf, dict) and isinstance(nf.get("snapshot_pre_rendimento"), dict):
+                _garantir_perdas_separadas_snapshot(nf["snapshot_pre_rendimento"], idx_ref)
+        if peca.get("lote_status") not in ("em_andamento", "fechado"):
+            peca["lote_status"] = "em_andamento" if peca["nfs_ciclo"] else "fechado"
+        try:
+            peca["saldo_camara_intacto_kg"] = max(0.0, float(peca.get("saldo_camara_intacto_kg", 0.0) or 0.0))
+        except Exception:
+            peca["saldo_camara_intacto_kg"] = 0.0
+    return state
+
+
 def get_default_state() -> dict:
-    return {
+    return ensure_pre_rendimento_schema({
         "desossas": {
             "DIANTEIRO": {
                 "titulo": "DIANTEIRO (Boi Casado)",
@@ -528,7 +655,7 @@ def get_default_state() -> dict:
                 "observacao": "",
             },
         ],
-    }
+    })
 
 
 # ==============================================================================
@@ -536,11 +663,12 @@ def get_default_state() -> dict:
 # ==============================================================================
 
 def ensure_state_meta(state: dict) -> dict:
-    """Garante presença de metadados de concorrência (_meta) no estado operacional."""
+    """Garante presença de metadados de concorrência (_meta) e schema de Pré-Rendimento no estado operacional."""
     meta = state.setdefault("_meta", {})
     meta.setdefault("versao", 1)
     meta.setdefault("atualizado_por", "")
     meta.setdefault("atualizado_em", "")
+    ensure_pre_rendimento_schema(state)
     return state
 
 
@@ -982,19 +1110,770 @@ def calcular_desossa(dados_peca: dict, part_base: str = "rendimento") -> dict:
     }
 
 
+def sincronizar_cabecalho_pa_com_nfs(peca: dict) -> None:
+    """Mantém peso_peca_str, custo_kg (média ponderada) e notas alinhados com nfs_ciclo."""
+    nfs = peca.get("nfs_ciclo", [])
+    if not nfs:
+        return
+    pesos = [round(float(nf.get("peso_bruto_kg", 0.0) or 0.0), 3) for nf in nfs if float(nf.get("peso_bruto_kg", 0.0) or 0.0) > 0]
+    peca["peso_peca_str"] = " + ".join(f"{p:g}" for p in pesos)
+    peso_tot = sum(float(nf.get("peso_bruto_kg", 0.0) or 0.0) for nf in nfs)
+    custo_tot = sum(float(nf.get("custo_total_nf", 0.0) or 0.0) for nf in nfs)
+    if peso_tot > 0:
+        peca["custo_kg"] = round(custo_tot / peso_tot, 4)
+    notas = [str(nf.get("numero_nf", "")).strip() for nf in nfs if str(nf.get("numero_nf", "")).strip()]
+    peca["notas"] = ", ".join(notas)
+
+
+def calcular_pre_rendimento_nf(
+    peso_bruto_kg: float,
+    custo_kg_nf: float,
+    cortes_peca: list[dict],
+    indices_pct: dict[str, float],
+) -> dict:
+    """
+    Calcula o Pré-Rendimento imediato de uma NF de Ponta de Agulha na chegada:
+    - Aplica os percentuais históricos sobre o peso bruto da NF.
+    - Calcula o custo unitário real de cada corte (K = L - L * MKD).
+    - Ajusta eventual resíduo de centavos no corte principal (3366) para que
+      Soma(Nota de Entrada Estimada) == Valor Total da Nota de Saída Bruta.
+    """
+    peso_bruto = round(max(0.0, float(peso_bruto_kg)), 3)
+    custo_kg = max(0.0, float(custo_kg_nf))
+    custo_total_nf = round(peso_bruto * custo_kg, 2)
+    idx_norm = normalizar_indices_pre_rendimento(indices_pct)
+
+    linhas = []
+    rendimento_est_kg = 0.0
+    venda_total_est = 0.0
+
+    for item in cortes_peca:
+        cod = int(item["codigo"])
+        pct = float(idx_norm.get(str(cod), 0.0))
+        peso_est = round(peso_bruto * pct, 3)
+        preco_venda = float(item.get("preco_venda", 0.0) or 0.0)
+        venda_est = peso_est * preco_venda
+        rendimento_est_kg += peso_est
+        venda_total_est += venda_est
+        linhas.append({
+            "codigo": cod,
+            "corte": item["corte"],
+            "pct_peca": pct,
+            "peso_est_kg": peso_est,
+            "preco_venda": preco_venda,
+            "venda_est_total": round(venda_est, 2),
+        })
+
+    rendimento_est_kg = round(rendimento_est_kg, 3)
+    quebra_est_kg = round(max(0.0, peso_bruto - rendimento_est_kg), 3)
+    perda_apontada_est_kg = round(min(quebra_est_kg, peso_bruto * float(idx_norm["perda_apontada"])), 3)
+    perda_verificada_est_kg = round(max(0.0, quebra_est_kg - perda_apontada_est_kg), 3)
+    mkp_est_pct = ((venda_total_est - custo_total_nf) / custo_total_nf) if custo_total_nf > 0 else 0.0
+    mkd_est_pct = ((venda_total_est - custo_total_nf) / venda_total_est) if venda_total_est > 0 else 0.0
+
+    for l in linhas:
+        custo_unit_exato = l["preco_venda"] - (l["preco_venda"] * mkd_est_pct) if venda_total_est > 0 else 0.0
+        l["custo_est_kg_erp"] = round(custo_unit_exato, 4)
+        l["custo_est_kg"] = round(custo_unit_exato, 2)
+        l["custo_est_total"] = round(l["peso_est_kg"] * custo_unit_exato, 2) if l["peso_est_kg"] > 0 else 0.0
+
+    # Ajuste de centavos para fechar 100% com o custo total da Nota de Saída Bruta
+    soma_custos = round(sum(l["custo_est_total"] for l in linhas), 2)
+    diff_centavos = round(custo_total_nf - soma_custos, 2)
+    if abs(diff_centavos) > 0 and custo_total_nf > 0:
+        alvo = next((l for l in linhas if l["codigo"] == 3366 and l["peso_est_kg"] > 0), None)
+        if alvo is None:
+            positivos = [l for l in linhas if l["peso_est_kg"] > 0]
+            alvo = max(positivos, key=lambda x: x["peso_est_kg"]) if positivos else None
+        if alvo is not None:
+            alvo["custo_est_total"] = round(alvo["custo_est_total"] + diff_centavos, 2)
+            alvo["custo_est_kg_erp"] = round(alvo["custo_est_total"] / alvo["peso_est_kg"], 4)
+            alvo["custo_est_kg"] = round(alvo["custo_est_kg_erp"], 2)
+
+    return {
+        "peso_bruto_kg": peso_bruto,
+        "custo_kg_nf": custo_kg,
+        "custo_total_nf": custo_total_nf,
+        "rendimento_est_kg": rendimento_est_kg,
+        "rendimento_est_pct": (rendimento_est_kg / peso_bruto) if peso_bruto > 0 else 0.0,
+        "perda_apontada_est_kg": perda_apontada_est_kg,
+        "perda_apontada_est_pct": (perda_apontada_est_kg / peso_bruto) if peso_bruto > 0 else 0.0,
+        "perda_verificada_est_kg": perda_verificada_est_kg,
+        "perda_verificada_est_pct": (perda_verificada_est_kg / peso_bruto) if peso_bruto > 0 else 0.0,
+        "quebra_est_kg": quebra_est_kg,
+        "quebra_est_pct": (quebra_est_kg / peso_bruto) if peso_bruto > 0 else 0.0,
+        "venda_total_est": round(venda_total_est, 2),
+        "mkp_est_pct": mkp_est_pct,
+        "mkd_est_pct": mkd_est_pct,
+        "cortes": linhas,
+    }
+
+
+def limpar_pesagens_banca_pa(state: dict, chave_pa: str) -> None:
+    """Zera apenas as pesagens da banca (cortes e perda apontada) mantendo intactas as NFs do ciclo."""
+    ensure_pre_rendimento_schema(state)
+    peca = state["desossas"][chave_pa]
+    for c in peca.get("cortes", []):
+        c["pesagens"] = ""
+    peca["perda_apontada_str"] = ""
+    if peca.get("nfs_ciclo"):
+        peca["lote_status"] = "em_andamento"
+
+
+def adicionar_nf_ciclo_pa(
+    state: dict,
+    chave_pa: str,
+    numero_nf: str,
+    peso_bruto_kg: float,
+    custo_kg_nf: float,
+    limpar_banca_se_primeira_nf: bool = False,
+) -> dict:
+    """Registra uma nova NF no ciclo aberto de Ponta de Agulha e congela seu espelho de Pré-Rendimento."""
+    ensure_pre_rendimento_schema(state)
+    if chave_pa not in PA_CHAVES:
+        raise ValueError(f"Guia '{chave_pa}' não suporta ciclo de Pré-Rendimento de Ponta de Agulha.")
+    peso_val = round(float(peso_bruto_kg), 3)
+    custo_val = float(custo_kg_nf)
+    if peso_val <= 0 or custo_val <= 0:
+        raise ValueError("Peso bruto e custo unitário da NF devem ser maiores que zero.")
+
+    peca = state["desossas"][chave_pa]
+    if limpar_banca_se_primeira_nf and len(peca.get("nfs_ciclo", [])) == 0:
+        limpar_pesagens_banca_pa(state, chave_pa)
+
+    indices = state["pre_rendimento_padrao"][chave_pa]["indices_pct"]
+    snap = calcular_pre_rendimento_nf(peso_val, custo_val, peca["cortes"], indices)
+
+    uid = f"nf_{int(agora_br().timestamp() * 1000)}_{len(peca['nfs_ciclo']) + 1}"
+    registro = {
+        "uid": uid,
+        "numero_nf": str(numero_nf or "").strip() or f"NF-{len(peca['nfs_ciclo']) + 1}",
+        "data_entrada": agora_br().strftime("%d/%m/%Y %H:%M"),
+        "peso_bruto_kg": peso_val,
+        "custo_kg_nf": round(custo_val, 4),
+        "custo_total_nf": snap["custo_total_nf"],
+        "origem_tipo": "nf_fornecedor",
+        "ja_pre_lancado_erp": True,
+        "snapshot_pre_rendimento": snap,
+    }
+    peca["nfs_ciclo"].append(registro)
+    peca["lote_status"] = "em_andamento"
+    sincronizar_cabecalho_pa_com_nfs(peca)
+    return registro
+
+
+def remover_nf_ciclo_pa(state: dict, chave_pa: str, uid_nf: str) -> bool:
+    """Remove uma NF específica do ciclo aberto e ressincroniza o cabeçalho da peça."""
+    ensure_pre_rendimento_schema(state)
+    peca = state["desossas"][chave_pa]
+    antes = len(peca["nfs_ciclo"])
+    peca["nfs_ciclo"] = [nf for nf in peca["nfs_ciclo"] if nf.get("uid") != uid_nf]
+    if len(peca["nfs_ciclo"]) == antes:
+        return False
+    if not peca["nfs_ciclo"]:
+        peca["peso_peca_str"] = ""
+        peca["notas"] = ""
+        peca["saldo_camara_intacto_kg"] = 0.0
+        peca["lote_status"] = "fechado"
+    else:
+        sincronizar_cabecalho_pa_com_nfs(peca)
+    return True
+
+
+def importar_lote_legado_para_nfs_pa(state: dict, chave_pa: str) -> int:
+    """Converte pesos/notas do formato legado (peso_peca_str) em registros individuais de nfs_ciclo."""
+    ensure_pre_rendimento_schema(state)
+    peca = state["desossas"][chave_pa]
+    if peca.get("nfs_ciclo"):
+        return 0
+    _, _, pesos, _ = parse_pesagens(peca.get("peso_peca_str", ""))
+    custo_kg = float(peca.get("custo_kg", 0.0) or 0.0)
+    if not pesos or custo_kg <= 0:
+        return 0
+    notas_tokens = [n.strip() for n in str(peca.get("notas", "")).split(",") if n.strip()]
+    adicionadas = 0
+    for idx, p in enumerate(pesos):
+        num_nf = notas_tokens[idx] if idx < len(notas_tokens) else f"LOTE-{idx + 1}"
+        adicionar_nf_ciclo_pa(state, chave_pa, num_nf, p, custo_kg)
+        adicionadas += 1
+    return adicionadas
+
+
+def _escalar_snapshot_pre_rendimento(snap_acum: dict, fator: float) -> dict:
+    """Escala proporcionalmente pesos e custos de um snapshot acumulado (ex: saldo de câmara)."""
+    f = max(0.0, min(1.0, float(fator)))
+    peso_bruto = round(snap_acum["peso_bruto_kg"] * f, 3)
+    custo_total_nf = round(snap_acum["custo_total_nf"] * f, 2)
+    cortes_esc = []
+    rend_est = 0.0
+    venda_est = 0.0
+    for c in snap_acum["cortes"]:
+        p_esc = round(c["peso_est_kg"] * f, 3)
+        c_tot = round(c["custo_est_total"] * f, 2)
+        v_tot = round(p_esc * c["preco_venda"], 2)
+        rend_est += p_esc
+        venda_est += v_tot
+        c_unit_erp = round(c_tot / p_esc, 4) if p_esc > 0 else c["custo_est_kg_erp"]
+        cortes_esc.append({
+            "codigo": c["codigo"],
+            "corte": c["corte"],
+            "pct_peca": c["pct_peca"],
+            "peso_est_kg": p_esc,
+            "preco_venda": c["preco_venda"],
+            "venda_est_total": v_tot,
+            "custo_est_kg_erp": c_unit_erp,
+            "custo_est_kg": round(c_unit_erp, 2),
+            "custo_est_total": c_tot,
+        })
+    soma_c = round(sum(c["custo_est_total"] for c in cortes_esc), 2)
+    diff_c = round(custo_total_nf - soma_c, 2)
+    if abs(diff_c) > 0 and custo_total_nf > 0:
+        alvo = next((c for c in cortes_esc if c["codigo"] == 3366 and c["peso_est_kg"] > 0), None)
+        if alvo is not None:
+            alvo["custo_est_total"] = round(alvo["custo_est_total"] + diff_c, 2)
+            alvo["custo_est_kg_erp"] = round(alvo["custo_est_total"] / alvo["peso_est_kg"], 4)
+            alvo["custo_est_kg"] = round(alvo["custo_est_kg_erp"], 2)
+    rend_est = round(rend_est, 3)
+    quebra_est = round(max(0.0, peso_bruto - rend_est), 3)
+    p_ap_orig = float(snap_acum.get("perda_apontada_est_kg", 0.0) or 0.0)
+    q_orig = float(snap_acum.get("quebra_est_kg", 0.0) or 0.0)
+    ratio_ap = (p_ap_orig / q_orig) if q_orig > 0 else 0.74
+    p_ap_esc = round(min(quebra_est, quebra_est * ratio_ap), 3)
+    p_ver_esc = round(max(0.0, quebra_est - p_ap_esc), 3)
+    mkp = ((venda_est - custo_total_nf) / custo_total_nf) if custo_total_nf > 0 else 0.0
+    mkd = ((venda_est - custo_total_nf) / venda_est) if venda_est > 0 else 0.0
+    return {
+        "peso_bruto_kg": peso_bruto,
+        "custo_kg_nf": round(custo_total_nf / peso_bruto, 4) if peso_bruto > 0 else 0.0,
+        "custo_total_nf": custo_total_nf,
+        "rendimento_est_kg": rend_est,
+        "rendimento_est_pct": (rend_est / peso_bruto) if peso_bruto > 0 else 0.0,
+        "perda_apontada_est_kg": p_ap_esc,
+        "perda_apontada_est_pct": (p_ap_esc / peso_bruto) if peso_bruto > 0 else 0.0,
+        "perda_verificada_est_kg": p_ver_esc,
+        "perda_verificada_est_pct": (p_ver_esc / peso_bruto) if peso_bruto > 0 else 0.0,
+        "quebra_est_kg": quebra_est,
+        "quebra_est_pct": (quebra_est / peso_bruto) if peso_bruto > 0 else 0.0,
+        "venda_total_est": round(venda_est, 2),
+        "mkp_est_pct": mkp,
+        "mkd_est_pct": mkd,
+        "cortes": cortes_esc,
+    }
+
+
+def agregar_pre_rendimento_ciclo(state: dict, chave_pa: str) -> dict:
+    """Consolida a soma de todos os snapshots de Pré-Rendimento registrados em nfs_ciclo."""
+    ensure_pre_rendimento_schema(state)
+    peca = state["desossas"][chave_pa]
+    nfs = peca.get("nfs_ciclo", [])
+    if not nfs:
+        peso_leg, _, _, _ = parse_pesagens(peca.get("peso_peca_str", ""))
+        custo_leg = float(peca.get("custo_kg", 0.0) or 0.0)
+        indices = state["pre_rendimento_padrao"][chave_pa]["indices_pct"]
+        snap_teorico = calcular_pre_rendimento_nf(peso_leg, custo_leg, peca["cortes"], indices)
+        snap_teorico["tem_nfs_ciclo"] = False
+        snap_teorico["qtd_nfs"] = 0
+        return snap_teorico
+
+    peso_bruto_tot = round(sum(float(nf.get("peso_bruto_kg", 0.0)) for nf in nfs), 3)
+    custo_tot_nf = round(sum(float(nf.get("custo_total_nf", 0.0)) for nf in nfs), 2)
+    acum_cortes: dict[int, dict] = {}
+    for item in peca.get("cortes", []):
+        cod = int(item["codigo"])
+        acum_cortes[cod] = {
+            "codigo": cod,
+            "corte": item["corte"],
+            "peso_est_kg": 0.0,
+            "custo_est_total": 0.0,
+            "venda_est_total": 0.0,
+            "preco_venda": float(item.get("preco_venda", 0.0) or 0.0),
+        }
+
+    for nf in nfs:
+        snap = nf.get("snapshot_pre_rendimento", {})
+        for c in snap.get("cortes", []):
+            cod = int(c["codigo"])
+            if cod not in acum_cortes:
+                acum_cortes[cod] = {
+                    "codigo": cod,
+                    "corte": c["corte"],
+                    "peso_est_kg": 0.0,
+                    "custo_est_total": 0.0,
+                    "venda_est_total": 0.0,
+                    "preco_venda": float(c.get("preco_venda", 0.0) or 0.0),
+                }
+            acum_cortes[cod]["peso_est_kg"] += float(c.get("peso_est_kg", 0.0))
+            acum_cortes[cod]["custo_est_total"] += float(c.get("custo_est_total", 0.0))
+            acum_cortes[cod]["venda_est_total"] += float(c.get("venda_est_total", 0.0))
+
+    linhas = []
+    rend_est_tot = 0.0
+    venda_tot_est = 0.0
+    for item in peca.get("cortes", []):
+        cod = int(item["codigo"])
+        a = acum_cortes[cod]
+        p_kg = round(a["peso_est_kg"], 3)
+        c_tot = round(a["custo_est_total"], 2)
+        v_tot = round(a["venda_est_total"], 2)
+        c_unit_erp = round(c_tot / p_kg, 4) if p_kg > 0 else 0.0
+        rend_est_tot += p_kg
+        venda_tot_est += v_tot
+        linhas.append({
+            "codigo": cod,
+            "corte": a["corte"],
+            "pct_peca": (p_kg / peso_bruto_tot) if peso_bruto_tot > 0 else 0.0,
+            "peso_est_kg": p_kg,
+            "preco_venda": a["preco_venda"],
+            "venda_est_total": v_tot,
+            "custo_est_kg_erp": c_unit_erp,
+            "custo_est_kg": round(c_unit_erp, 2),
+            "custo_est_total": c_tot,
+        })
+
+    rend_est_tot = round(rend_est_tot, 3)
+    quebra_est_tot = round(max(0.0, peso_bruto_tot - rend_est_tot), 3)
+    perda_ap_tot = round(
+        min(
+            quebra_est_tot,
+            sum(float(nf.get("snapshot_pre_rendimento", {}).get("perda_apontada_est_kg", 0.0) or 0.0) for nf in nfs),
+        ),
+        3,
+    )
+    perda_ver_tot = round(max(0.0, quebra_est_tot - perda_ap_tot), 3)
+    mkp = ((venda_tot_est - custo_tot_nf) / custo_tot_nf) if custo_tot_nf > 0 else 0.0
+    mkd = ((venda_tot_est - custo_tot_nf) / venda_tot_est) if venda_tot_est > 0 else 0.0
+
+    return {
+        "tem_nfs_ciclo": True,
+        "qtd_nfs": len(nfs),
+        "peso_bruto_kg": peso_bruto_tot,
+        "custo_kg_nf": round(custo_tot_nf / peso_bruto_tot, 4) if peso_bruto_tot > 0 else 0.0,
+        "custo_total_nf": custo_tot_nf,
+        "rendimento_est_kg": rend_est_tot,
+        "rendimento_est_pct": (rend_est_tot / peso_bruto_tot) if peso_bruto_tot > 0 else 0.0,
+        "perda_apontada_est_kg": perda_ap_tot,
+        "perda_apontada_est_pct": (perda_ap_tot / peso_bruto_tot) if peso_bruto_tot > 0 else 0.0,
+        "perda_verificada_est_kg": perda_ver_tot,
+        "perda_verificada_est_pct": (perda_ver_tot / peso_bruto_tot) if peso_bruto_tot > 0 else 0.0,
+        "quebra_est_kg": quebra_est_tot,
+        "quebra_est_pct": (quebra_est_tot / peso_bruto_tot) if peso_bruto_tot > 0 else 0.0,
+        "venda_total_est": round(venda_tot_est, 2),
+        "mkp_est_pct": mkp,
+        "mkd_est_pct": mkd,
+        "cortes": linhas,
+    }
+
+
+def calcular_reconciliacao_pa(state: dict, chave_pa: str) -> dict:
+    """
+    Compara o Pré-Rendimento proporcionalmente consumido (descontando caixas intactas na câmara)
+    contra as pesagens reais da banca, decompondo ajustes residuais p/ ERP, Notas de Perda e Caixaria.
+    """
+    ensure_pre_rendimento_schema(state)
+    peca = state["desossas"][chave_pa]
+    pre_acum = agregar_pre_rendimento_ciclo(state, chave_pa)
+
+    peso_bruto_total = pre_acum["peso_bruto_kg"]
+    custo_medio_bruto = pre_acum["custo_kg_nf"]
+    saldo_camara = round(min(max(0.0, float(peca.get("saldo_camara_intacto_kg", 0.0) or 0.0)), peso_bruto_total), 3)
+    peso_processado_kg = round(max(0.0, peso_bruto_total - saldo_camara), 3)
+    fator_processado = (peso_processado_kg / peso_bruto_total) if peso_bruto_total > 0 else 0.0
+    fator_camara = max(0.0, 1.0 - fator_processado)
+
+    pre_consumido = _escalar_snapshot_pre_rendimento(pre_acum, fator_processado)
+    pre_camara = _escalar_snapshot_pre_rendimento(pre_acum, fator_camara)
+
+    # Apuração real da banca sobre o peso efetivamente processado
+    peca_proc = copy.deepcopy(peca)
+    peca_proc["peso_peca_str"] = f"{peso_processado_kg:g}" if peso_processado_kg > 0 else ""
+    peca_proc["custo_kg"] = custo_medio_bruto
+    calc_real = calcular_desossa(peca_proc, part_base="rendimento")
+
+    map_pre = {int(c["codigo"]): c for c in pre_consumido["cortes"]}
+    map_real = {int(l["codigo"]): l for l in calc_real["linhas"]}
+
+    linhas_comparativo = []
+    espelho_ajuste_erp = []
+
+    for item in peca.get("cortes", []):
+        cod = int(item["codigo"])
+        c_pre = map_pre.get(cod, {})
+        c_real = map_real.get(cod, {})
+        p_pre = round(float(c_pre.get("peso_est_kg", 0.0)), 3)
+        p_real = round(float(c_real.get("peso_kg", 0.0)), 3)
+        delta_kg = round(p_real - p_pre, 3)
+        custo_pre_kg = round(float(c_pre.get("custo_est_kg", 0.0)), 2)
+        custo_real_kg = round(float(c_real.get("custo_kg", 0.0)), 2)
+        custo_ref = custo_real_kg if (delta_kg > 0 and custo_real_kg > 0) else custo_pre_kg
+        delta_valor = round(delta_kg * custo_ref, 2)
+
+        if delta_kg > 0.005:
+            acao_erp = "ENTRADA COMPLEMENTAR"
+        elif delta_kg < -0.005:
+            acao_erp = "SAÍDA RESIDUAL"
+        else:
+            acao_erp = "CONFERIDO (OK)"
+
+        linhas_comparativo.append({
+            "codigo": cod,
+            "corte": item["corte"],
+            "peso_pre_kg": p_pre,
+            "peso_real_kg": p_real,
+            "delta_kg": delta_kg,
+            "custo_pre_kg": custo_pre_kg,
+            "custo_real_kg": custo_real_kg,
+            "delta_valor_rs": delta_valor,
+            "acao_erp": acao_erp,
+        })
+
+        if abs(delta_kg) > 0.005:
+            espelho_ajuste_erp.append({
+                "codigo": cod,
+                "corte": item["corte"],
+                "tipo_movimento": "ENTRADA" if delta_kg > 0 else "SAÍDA",
+                "quantidade_kg": round(abs(delta_kg), 3),
+                "custo_unitario_rs": custo_ref,
+                "valor_total_rs": round(abs(delta_kg) * custo_ref, 2),
+            })
+
+    perda_apontada_pre_kg = round(float(pre_consumido.get("perda_apontada_est_kg", 0.0)), 3)
+    perda_apontada_real_kg = round(float(calc_real["perda_apontada"]), 3)
+    delta_perda_apontada_kg = round(perda_apontada_real_kg - perda_apontada_pre_kg, 3)
+
+    perda_verificada_pre_kg = round(float(pre_consumido.get("perda_verificada_est_kg", 0.0)), 3)
+    perda_verificada_real_kg = round(float(calc_real["perda_verificada"]), 3)
+    delta_perda_verificada_kg = round(perda_verificada_real_kg - perda_verificada_pre_kg, 3)
+
+    quebra_pre_kg = pre_consumido["quebra_est_kg"]
+    quebra_real_kg = round(max(0.0, peso_processado_kg - calc_real["rendimento_total"]), 3)
+    quebra_extra_kg = round(max(0.0, quebra_real_kg - quebra_pre_kg), 3)
+    ganho_rendimento_kg = round(max(0.0, quebra_pre_kg - quebra_real_kg), 3)
+    tem_conflito_pesagens_antigas = bool(peca.get("nfs_ciclo") and calc_real["perda_verificada"] < -0.05)
+
+    custo_pre_3366 = round(float(map_pre.get(3366, {}).get("custo_est_kg", 0.0)), 2)
+    quebra_extra_rs = round(quebra_extra_kg * custo_pre_3366, 2)
+
+    # Decomposição de conversões entre cortes (3366 -> 6030 / 6032) para 1-clique na Caixaria
+    conversoes_caixaria = []
+    comp_map = {r["codigo"]: r for r in linhas_comparativo}
+    delta_3366 = comp_map.get(3366, {}).get("delta_kg", 0.0)
+    if delta_3366 < -0.005:
+        saldo_saida_3366 = abs(delta_3366)
+        for cod_sub in (6030, 6032):
+            d_sub = comp_map.get(cod_sub, {}).get("delta_kg", 0.0)
+            if d_sub > 0.005 and saldo_saida_3366 > 0.005:
+                kg_conv = round(min(d_sub, saldo_saida_3366), 3)
+                conversoes_caixaria.append({
+                    "codigo_saida": 3366,
+                    "corte_saida": "PONTA DE AGULHA KG",
+                    "codigo_entrada": cod_sub,
+                    "corte_entrada": comp_map[cod_sub]["corte"],
+                    "peso_kg": kg_conv,
+                    "custo_saida_kg": custo_pre_3366,
+                })
+                saldo_saida_3366 = round(saldo_saida_3366 - kg_conv, 3)
+
+    apontado_total_banca = round(calc_real["rendimento_total"] + calc_real["perda_apontada"], 3)
+    progresso_banca_pct = (apontado_total_banca / peso_processado_kg) if peso_processado_kg > 0 else 0.0
+    amostra_valida = (
+        peso_processado_kg > 0
+        and calc_real["rendimento_total"] > 0
+        and calc_real["perda_verificada"] >= -0.05
+        and (calc_real["rendimento_total"] / peso_processado_kg) >= 0.50
+    )
+
+    return {
+        "chave_pa": chave_pa,
+        "tem_nfs_ciclo": pre_acum["tem_nfs_ciclo"],
+        "qtd_nfs": pre_acum["qtd_nfs"],
+        "lote_status": peca.get("lote_status", "fechado"),
+        "peso_bruto_total_kg": peso_bruto_total,
+        "custo_medio_bruto_kg": custo_medio_bruto,
+        "custo_total_ciclo_rs": pre_acum["custo_total_nf"],
+        "saldo_camara_kg": saldo_camara,
+        "peso_processado_kg": peso_processado_kg,
+        "fator_processado": fator_processado,
+        "fator_camara": fator_camara,
+        "pre_acumulado": pre_acum,
+        "pre_consumido": pre_consumido,
+        "pre_camara": pre_camara,
+        "calc_real": calc_real,
+        "linhas_comparativo": linhas_comparativo,
+        "espelho_ajuste_erp": espelho_ajuste_erp,
+        "perda_apontada_pre_kg": perda_apontada_pre_kg,
+        "perda_apontada_real_kg": perda_apontada_real_kg,
+        "delta_perda_apontada_kg": delta_perda_apontada_kg,
+        "perda_verificada_pre_kg": perda_verificada_pre_kg,
+        "perda_verificada_real_kg": perda_verificada_real_kg,
+        "delta_perda_verificada_kg": delta_perda_verificada_kg,
+        "quebra_pre_kg": quebra_pre_kg,
+        "quebra_real_kg": quebra_real_kg,
+        "quebra_extra_kg": quebra_extra_kg,
+        "quebra_extra_rs": quebra_extra_rs,
+        "custo_pre_3366": custo_pre_3366,
+        "ganho_rendimento_kg": ganho_rendimento_kg,
+        "conversoes_caixaria": conversoes_caixaria,
+        "apontado_total_banca_kg": apontado_total_banca,
+        "progresso_banca_pct": progresso_banca_pct,
+        "amostra_valida_calibragem": amostra_valida,
+        "tem_conflito_pesagens_antigas": tem_conflito_pesagens_antigas,
+    }
+
+
+def _extrair_amostra_pa_de_peca(peca_dict: dict, peso_override: float | None = None) -> dict | None:
+    """Extrai amostra válida {peso_base, pesos_cortes} de uma guia PA para média móvel."""
+    if not isinstance(peca_dict, dict):
+        return None
+    if peso_override is not None:
+        peso_base = float(peso_override)
+        peca_eval = copy.deepcopy(peca_dict)
+        peca_eval["peso_peca_str"] = f"{peso_base:g}"
+        calc = calcular_desossa(peca_eval, part_base="rendimento")
+    else:
+        calc = calcular_desossa(peca_dict, part_base="rendimento")
+        peso_base = calc["peso_peca"]
+
+    if peso_base <= 0 or calc["rendimento_total"] <= 0:
+        return None
+    if calc["perda_verificada"] < -0.05:
+        return None
+    if (calc["rendimento_total"] / peso_base) < 0.50:
+        return None
+
+    pesos_cortes = {str(l["codigo"]): float(l["peso_kg"]) for l in calc["linhas"]}
+    p_ap = max(0.0, float(calc["perda_apontada"]))
+    p_ver = max(0.0, float(calc["perda_verificada"]))
+    quebra_tot = max(0.0, peso_base - calc["rendimento_total"])
+    return {
+        "peso_base": peso_base,
+        "3366": pesos_cortes.get("3366", 0.0),
+        "6030": pesos_cortes.get("6030", 0.0),
+        "6032": pesos_cortes.get("6032", 0.0),
+        "perda_apontada": p_ap,
+        "perda_verificada": p_ver,
+        "quebra_total": quebra_tot,
+    }
+
+
+def recalibrar_indice_historico_pa(
+    state: dict,
+    chave_pa: str,
+    amostra_atual: dict | None = None,
+    forcar_atualizacao: bool = False,
+) -> dict[str, float]:
+    """
+    Calcula a média móvel ponderada pelo peso processado dos últimos `janela_historico`
+    fechamentos válidos da guia `chave_pa` e atualiza `indices_pct` quando em modo `auto`.
+    """
+    ensure_pre_rendimento_schema(state)
+    cfg = state["pre_rendimento_padrao"][chave_pa]
+    janela = int(cfg.get("janela_historico", 5))
+
+    amostras: list[dict] = []
+    if amostra_atual and float(amostra_atual.get("peso_base", 0.0)) > 0:
+        amostras.append(amostra_atual)
+
+    df_hist = listar_historico()
+    if not df_hist.empty:
+        for _, row in df_hist.iterrows():
+            if len(amostras) >= janela:
+                break
+            try:
+                resumo = json.loads(row["resumo_json"]) if isinstance(row["resumo_json"], str) else (row["resumo_json"] or {})
+            except Exception:
+                resumo = {}
+            pa_meta = resumo.get("pa_amostras_reais", {}).get(chave_pa) if isinstance(resumo, dict) else None
+            if isinstance(pa_meta, dict) and float(pa_meta.get("peso_base", 0.0)) > 0:
+                amostras.append(pa_meta)
+                continue
+
+            try:
+                dados_h = json.loads(row["dados_json"]) if isinstance(row["dados_json"], str) else (row["dados_json"] or {})
+            except Exception:
+                dados_h = {}
+            peca_h = dados_h.get("desossas", {}).get(chave_pa) if isinstance(dados_h, dict) else None
+            am = _extrair_amostra_pa_de_peca(peca_h)
+            if am:
+                amostras.append(am)
+
+    amostras = amostras[:janela]
+    if not amostras:
+        return dict(cfg["indices_pct"])
+
+    soma_base = sum(float(a["peso_base"]) for a in amostras)
+    base_def = DEFAULT_PRE_RENDIMENTO_PADRAO.get(chave_pa, DEFAULT_PRE_RENDIMENTO_PADRAO["PA_MASTERBOI"])["indices_pct"]
+    q_def = float(base_def["perda_apontada"]) + float(base_def["perda_verificada"])
+    ratio_ap_def = (float(base_def["perda_apontada"]) / q_def) if q_def > 0 else 0.74
+
+    soma_ap = 0.0
+    soma_ver = 0.0
+    for a in amostras:
+        if "perda_apontada" in a or "perda_verificada" in a:
+            soma_ap += max(0.0, float(a.get("perda_apontada", 0.0)))
+            soma_ver += max(0.0, float(a.get("perda_verificada", 0.0)))
+        else:
+            q_a = max(0.0, float(a.get("quebra_total", 0.0)))
+            soma_ap += q_a * ratio_ap_def
+            soma_ver += q_a * (1.0 - ratio_ap_def)
+
+    novos = normalizar_indices_pre_rendimento(
+        {
+            "3366": sum(float(a.get("3366", 0.0)) for a in amostras) / soma_base,
+            "6030": sum(float(a.get("6030", 0.0)) for a in amostras) / soma_base,
+            "6032": sum(float(a.get("6032", 0.0)) for a in amostras) / soma_base,
+            "perda_apontada": soma_ap / soma_base,
+            "perda_verificada": soma_ver / soma_base,
+        },
+        fallback_chave=chave_pa,
+    )
+    if cfg.get("modo_calibragem") == "auto" or forcar_atualizacao:
+        cfg["indices_pct"] = novos
+    return novos
+
+
+def fechar_ciclo_pa_e_virar_camara(
+    state: dict,
+    chave_pa: str,
+    titulo_fechamento: str = "",
+    operador: str = "",
+) -> tuple[bool, str, dict]:
+    """
+    Arquiva o ciclo atual de Ponta de Agulha no histórico, recalibra a média móvel da guia
+    (se em modo automático), limpa as pesagens da banca e transporta eventual saldo de caixas
+    intactas na câmara para o próximo ciclo marcado como já pré-lançado no ERP.
+    """
+    ensure_pre_rendimento_schema(state)
+    peca = state["desossas"][chave_pa]
+    rec = calcular_reconciliacao_pa(state, chave_pa)
+
+    # Prepara snapshot arquivado refletindo o peso efetivamente processado na banca
+    state_arq = copy.deepcopy(state)
+    peca_arq = state_arq["desossas"][chave_pa]
+    peca_arq["peso_peca_str"] = f"{rec['peso_processado_kg']:g}" if rec["peso_processado_kg"] > 0 else peca_arq.get("peso_peca_str", "")
+    peca_arq["custo_kg"] = rec["custo_medio_bruto_kg"] or float(peca_arq.get("custo_kg", 0.0))
+    peca_arq["lote_status"] = "fechado"
+
+    resumo = gerar_resumo_consolidado(state_arq)
+    amostra_atual = _extrair_amostra_pa_de_peca(peca, peso_override=rec["peso_processado_kg"]) if rec["amostra_valida_calibragem"] else None
+    if amostra_atual:
+        resumo.setdefault("pa_amostras_reais", {})[chave_pa] = amostra_atual
+
+    titulo_final = titulo_fechamento.strip() or f"Ciclo {peca['titulo']} ({agora_br().strftime('%d/%m/%Y')})"
+    notas_ant = str(peca.get("notas", "")).strip()
+    ok_hist, msg_hist = salvar_historico_fechamento(titulo_final, notas_ant, resumo, state_arq, operador=operador)
+    if not ok_hist:
+        return False, msg_hist, rec
+
+    # Recalibra média móvel se modo automático e amostra válida
+    cfg = state["pre_rendimento_padrao"][chave_pa]
+    if cfg.get("modo_calibragem") == "auto" and amostra_atual:
+        recalibrar_indice_historico_pa(state, chave_pa, amostra_atual=None)
+
+    # Zera pesagens da banca
+    for c in peca.get("cortes", []):
+        c["pesagens"] = ""
+    peca["perda_apontada_str"] = ""
+
+    # Virada de saldo intacto na câmara (sem duplicar lançamento no ERP)
+    saldo_camara = rec["saldo_camara_kg"]
+    if saldo_camara > 0.005:
+        uid_saldo = f"saldo_{int(agora_br().timestamp() * 1000)}"
+        ref_notas = (notas_ant[:32] + "...") if len(notas_ant) > 35 else (notas_ant or "Ciclo Anterior")
+        peca["nfs_ciclo"] = [
+            {
+                "uid": uid_saldo,
+                "numero_nf": f"SALDO CÂMARA ({ref_notas})",
+                "data_entrada": agora_br().strftime("%d/%m/%Y %H:%M"),
+                "peso_bruto_kg": saldo_camara,
+                "custo_kg_nf": rec["custo_medio_bruto_kg"],
+                "custo_total_nf": rec["pre_camara"]["custo_total_nf"],
+                "origem_tipo": "saldo_camara_anterior",
+                "ja_pre_lancado_erp": True,
+                "snapshot_pre_rendimento": rec["pre_camara"],
+            }
+        ]
+        peca["saldo_camara_intacto_kg"] = 0.0
+        peca["lote_status"] = "em_andamento"
+        sincronizar_cabecalho_pa_com_nfs(peca)
+    else:
+        peca["nfs_ciclo"] = []
+        peca["peso_peca_str"] = ""
+        peca["notas"] = ""
+        peca["saldo_camara_intacto_kg"] = 0.0
+        peca["lote_status"] = "fechado"
+
+    ok_save, msg_save = save_state(state, operador=operador)
+    if not ok_save:
+        return True, f"Ciclo arquivado! {msg_save}", rec
+    return True, "Ciclo fechado, arquivado no histórico e saldo atualizado com sucesso!", rec
+
+
+def _calcular_desossa_pa_consolidada(state: dict, chave_pa: str) -> dict:
+    """
+    Para PONTA_AGULHA e PA_MASTERBOI:
+    - Se há NFs no ciclo e lote_status == 'em_andamento', retorna os pesos e custos do Pré-Rendimento
+      ativo (evitando distorção na Visão Consolidada enquanto a banca pesa parcialmente).
+    - Caso contrário, retorna o cálculo real da banca via calcular_desossa.
+    """
+    ensure_pre_rendimento_schema(state)
+    peca = state["desossas"][chave_pa]
+    if peca.get("nfs_ciclo") and peca.get("lote_status") == "em_andamento":
+        pre = agregar_pre_rendimento_ciclo(state, chave_pa)
+        rend_tot = pre["rendimento_est_kg"]
+        linhas = []
+        for c in pre["cortes"]:
+            linhas.append({
+                "codigo": int(c["codigo"]),
+                "corte": c["corte"],
+                "pesagens": f"{c['peso_est_kg']:g}" if c["peso_est_kg"] > 0 else "",
+                "pesagens_norm": f"{c['peso_est_kg']:g}" if c["peso_est_kg"] > 0 else "",
+                "qtd_pesagens": 1 if c["peso_est_kg"] > 0 else 0,
+                "peso_kg": c["peso_est_kg"],
+                "preco_venda": c["preco_venda"],
+                "venda_total": c["venda_est_total"],
+                "part_pct": (c["peso_est_kg"] / rend_tot) if rend_tot > 0 else 0.0,
+                "custo_kg": c["custo_est_kg_erp"],
+            })
+        return {
+            "peso_peca": pre["peso_bruto_kg"],
+            "qtd_lotes_peca": pre["qtd_nfs"],
+            "custo_kg_entrada": pre["custo_kg_nf"],
+            "custo_total_entrada": pre["custo_total_nf"],
+            "rendimento_total": rend_tot,
+            "rendimento_pct": pre["rendimento_est_pct"],
+            "perda_apontada": pre["perda_apontada_est_kg"],
+            "qtd_pesagens_perda": 0,
+            "perda_apontada_pct": pre["perda_apontada_est_pct"],
+            "perda_verificada": pre["perda_verificada_est_kg"],
+            "perda_verificada_pct": pre["perda_verificada_est_pct"],
+            "venda_total": pre["venda_total_est"],
+            "mkp_pct": pre["mkp_est_pct"],
+            "mkd_pct": pre["mkd_est_pct"],
+            "linhas": linhas,
+            "usando_pre_rendimento": True,
+        }
+
+    res_real = calcular_desossa(peca, part_base="rendimento")
+    res_real["usando_pre_rendimento"] = False
+    return res_real
+
+
 def calcular_consolidado_bovino(state: dict) -> dict:
     """
     Reproduz fielmente a Guia BOVINO:
     1ª Parte: Soma automática de DIANTEIRO + TRASEIRO + PONTA_AGULHA (Boi Casado).
     2ª Parte: Preço Médio Ponderado somando o BOVINO (1ª parte) com DIANTEIRO MASTERBOI e P. A. MASTERBOI
               (e lotes extras de traseiro se informados).
+    Quando PONTA_AGULHA ou PA_MASTERBOI está com lote em andamento e NFs pré-lançadas,
+    usa automaticamente o Pré-Rendimento ativo para não distorcer o custo consolidado.
     """
+    ensure_pre_rendimento_schema(state)
     des = state["desossas"]
     res_diant = calcular_desossa(des["DIANTEIRO"], part_base="peca")
     res_tras = calcular_desossa(des["TRASEIRO"], part_base="rendimento")
-    res_pa = calcular_desossa(des["PONTA_AGULHA"], part_base="rendimento")
+    res_pa = _calcular_desossa_pa_consolidada(state, "PONTA_AGULHA")
     res_dm = calcular_desossa(des["DIANTEIRO_MASTERBOI"], part_base="peca")
-    res_pam = calcular_desossa(des["PA_MASTERBOI"], part_base="rendimento")
+    res_pam = _calcular_desossa_pa_consolidada(state, "PA_MASTERBOI")
 
     # Mapas por código de cada desossa
     map_diant = {r["codigo"]: r for r in res_diant["linhas"]}
@@ -1100,14 +1979,22 @@ def calcular_consolidado_bovino(state: dict) -> dict:
             peso_mb = p_dm + p_pam
             custo_mb = ((p_dm * c_dm) + (p_pam * c_pam)) / peso_mb if peso_mb > 0 else 0.0
             pesagens_o_str = f"{peso_mb:g}" if peso_mb > 0 else ""
-            origem_mb = "Desossa Masterboi (Diant. + PA)"
+            origem_mb = (
+                "Desossa Masterboi (Diant. + Pré-Rend. PA)"
+                if res_pam.get("usando_pre_rendimento")
+                else "Desossa Masterboi (Diant. + PA)"
+            )
             editavel_op = False
         elif cod == 3366:
             # Ponta de Agulha vem de P. A. Masterboi
             peso_mb = map_pam.get(cod, {}).get("peso_kg", 0.0)
             custo_mb = map_pam.get(cod, {}).get("custo_kg", 0.0)
             pesagens_o_str = f"{peso_mb:g}" if peso_mb > 0 else ""
-            origem_mb = "Desossa PA Masterboi"
+            origem_mb = (
+                "Pré-Rendimento PA Masterboi (Lote Aberto)"
+                if res_pam.get("usando_pre_rendimento")
+                else "Desossa PA Masterboi"
+            )
             editavel_op = False
         elif cod in map_dm:
             # Demais cortes do Dianteiro vêm de Dianteiro Masterboi
@@ -1162,6 +2049,8 @@ def calcular_consolidado_bovino(state: dict) -> dict:
         "venda_total": venda_total,
         "mkp_pct": mkp_pct,
         "mkd_pct": mkd_pct,
+        "pa_boi_em_pre_rendimento": bool(res_pa.get("usando_pre_rendimento", False)),
+        "pa_mb_em_pre_rendimento": bool(res_pam.get("usando_pre_rendimento", False)),
         "linhas": linhas_bovino,
     }
 
@@ -1464,6 +2353,31 @@ def exportar_relatorio_rendimento_excel(state: dict) -> bytes:
             for l in linhas_anot
         ])
         df_anot.to_excel(writer, sheet_name="ANOTACOES_MIUDOS", index=False)
+
+        # 6. Aba PA_PRE_RENDIMENTO_RECONC (NFs e Reconciliação de Ponta de Agulha)
+        linhas_pa_rec = []
+        for chave_pa in PA_CHAVES:
+            rec_pa = calcular_reconciliacao_pa(state, chave_pa)
+            titulo_pa = state["desossas"][chave_pa]["titulo"]
+            for l_rec in rec_pa["linhas_comparativo"]:
+                linhas_pa_rec.append(
+                    {
+                        "Guia PA": titulo_pa,
+                        "Status Lote": rec_pa["lote_status"],
+                        "Peso Bruto Ciclo (KG)": rec_pa["peso_bruto_total_kg"],
+                        "Saldo Câmara (KG)": rec_pa["saldo_camara_kg"],
+                        "Peso Processado (KG)": rec_pa["peso_processado_kg"],
+                        "Código": l_rec["codigo"],
+                        "Corte": l_rec["corte"],
+                        "Pré-Lançado (KG)": l_rec["peso_pre_kg"],
+                        "Real Banca (KG)": l_rec["peso_real_kg"],
+                        "Diferença (KG)": l_rec["delta_kg"],
+                        "Custo Pré (R$/KG)": l_rec["custo_pre_kg"],
+                        "Custo Real (R$/KG)": l_rec["custo_real_kg"],
+                        "Ação ERP": l_rec["acao_erp"],
+                    }
+                )
+        pd.DataFrame(linhas_pa_rec).to_excel(writer, sheet_name="PA_PRE_RENDIMENTO_RECONC", index=False)
 
     return output.getvalue()
 

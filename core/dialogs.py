@@ -135,3 +135,74 @@ def dialog_enviar_nf_conflito(
                 st.rerun()
 
     _modal()
+
+
+def dialog_fechar_ciclo_pa(
+    chave_pa: str,
+    titulo_peca: str,
+    notas_padrao: str,
+    rec_info: dict[str, Any],
+    modo_calibragem: str,
+    on_confirmar: Callable[[str], None],
+) -> None:
+    """Confirma encerramento do ciclo de Ponta de Agulha, calibragem histórica e virada de câmara."""
+
+    @st.dialog(f"Fechar ciclo — {titulo_peca}")
+    def _modal() -> None:
+        peso_proc = float(rec_info.get("peso_processado_kg", 0.0))
+        saldo_cam = float(rec_info.get("saldo_camara_kg", 0.0))
+        quebra_extra = float(rec_info.get("quebra_extra_kg", 0.0))
+        ganho_rend = float(rec_info.get("ganho_rendimento_kg", 0.0))
+        amostra_ok = bool(rec_info.get("amostra_valida_calibragem", False))
+
+        st.info(
+            f"Peso efetivamente processado na banca: **{peso_proc:,.3f} kg** | "
+            f"Quebra extra: **{quebra_extra:,.3f} kg** | Ganho de rendimento: **{ganho_rend:,.3f} kg**.",
+            title="Resumo do fechamento",
+        )
+
+        if saldo_cam > 0.005:
+            st.warning(
+                f"Existem **{saldo_cam:,.3f} kg** de caixas intactas na câmara fria. "
+                "Esse saldo será transportado automaticamente para o próximo ciclo marcado como "
+                "**Já Pré-Lançado no ERP** (sem gerar lançamento duplicado).",
+                title="Virada automática de câmara",
+            )
+
+        if modo_calibragem == "auto":
+            if amostra_ok:
+                st.success(
+                    "A média histórica ponderada desta guia será recalibrada automaticamente com os dados reais deste ciclo.",
+                    title="Auto-calibragem ativa",
+                )
+            else:
+                st.warning(
+                    "Os apontamentos da banca ainda não atingiram o critério mínimo de amostra completa (≥ 50% de rendimento sem quebra negativa). "
+                    "O fechamento será arquivado sem alterar a média histórica atual.",
+                    title="Média histórica preservada",
+                )
+        else:
+            st.caption("Modo de calibragem atual: **Manual (Fixo)** — os percentuais padrão não serão alterados.")
+
+        titulo_in = st.text_input(
+            "Título do fechamento no histórico:",
+            value=f"Ciclo {titulo_peca} ({notas_padrao[:28]})" if notas_padrao else f"Ciclo {titulo_peca}",
+            key=f"dlg_pa_titulo_{chave_pa}",
+        )
+
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("Cancelar", key=f"dlg_pa_cancel_{chave_pa}", width="stretch"):
+                st.rerun()
+        with c2:
+            if st.button(
+                "Confirmar Fechamento",
+                key=f"dlg_pa_ok_{chave_pa}",
+                type="primary",
+                icon=":material/check_circle:",
+                width="stretch",
+            ):
+                on_confirmar(titulo_in.strip())
+                st.rerun()
+
+    _modal()
