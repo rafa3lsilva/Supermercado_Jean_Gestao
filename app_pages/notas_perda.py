@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import pandas as pd
 import streamlit as st
 
@@ -31,6 +32,114 @@ tab_frac, tab_2col, tab_unif = st.tabs(
 # ABA 1: FRACIONADOR & INTEGRAÇÃO COM CAIXARIA + HISTÓRICO
 # ------------------------------------------------------------------------------
 with tab_frac:
+    def _carregar_lote_em_sessao(lote_dict: dict) -> bool:
+        try:
+            payload_np = json.loads(lote_dict["payload_json"]) if isinstance(lote_dict["payload_json"], str) else (lote_dict["payload_json"] or {})
+        except Exception:
+            payload_np = {}
+        try:
+            resumo_np = json.loads(lote_dict["resumo_json"]) if isinstance(lote_dict["resumo_json"], str) else (lote_dict["resumo_json"] or [])
+        except Exception:
+            resumo_np = []
+        notas_rec = npe.reconstruir_notas_do_historico(payload_np)
+        if not notas_rec:
+            return False
+        s_map = npe.extrair_status_notas_do_historico(payload_np, resumo_np)
+        for idx_n in range(1, len(notas_rec) + 1):
+            nome_n = f"Nota_Perca_{idx_n:03d}.txt"
+            s_map.setdefault(nome_n, {"feito": False, "concluido_em": "", "obs": ""})
+        st.session_state["np_resultado"] = {
+            "notas": notas_rec,
+            "alvo": float(lote_dict.get("valor_alvo", 1000.0) or 1000.0),
+            "tolerancia_pct": float(lote_dict.get("tolerancia_pct", 20.0) or 20.0),
+            "origem": str(lote_dict.get("origem", "Histórico") or "Histórico"),
+            "titulo": str(lote_dict.get("titulo", "Lote de Perda") or "Lote de Perda"),
+            "modo": "Arquivo Único" if len(notas_rec) == 1 else "Fracionado",
+            "status_map": s_map,
+            "lote_id": int(lote_dict["id"]),
+        }
+        return True
+
+    def _persistir_checklist_lote(res_obj: dict) -> tuple[bool, str]:
+        notas_l = res_obj["notas"]
+        alvo_l = float(res_obj["alvo"])
+        tol_l = float(res_obj["tolerancia_pct"])
+        s_map_l = res_obj.setdefault("status_map", {})
+        resumo_atual_df = npe.gerar_resumo_notas(notas_l, alvo_l, tol_l, status_map=s_map_l)
+        payload_ser = npe.serializar_notas_para_historico(notas_l, status_map=s_map_l)
+        ok_s, msg_s, novo_id = data_manager.salvar_ou_atualizar_lote_nota_perda(
+            titulo=res_obj.get("titulo") or "Lote de Perda",
+            origem=res_obj.get("origem") or "Planilha",
+            operador=operador,
+            qtd_arquivos=len(notas_l),
+            qtd_itens=sum(len(n) for n in notas_l),
+            valor_total=float(resumo_atual_df["Valor"].sum()),
+            valor_alvo=alvo_l,
+            tolerancia_pct=tol_l,
+            resumo=resumo_atual_df.to_dict(orient="records"),
+            payload=payload_ser,
+            lote_id=res_obj.get("lote_id"),
+        )
+        if ok_s and novo_id is not None:
+            res_obj["lote_id"] = int(novo_id)
+        return ok_s, msg_s
+
+    # Abertura direta vinda da página Histórico & Analytics
+    abrir_lote_id = st.session_state.pop("np_abrir_lote_id", None)
+    if abrir_lote_id is not None:
+        lote_alvo_open = data_manager.obter_lote_nota_perda(int(abrir_lote_id))
+        if lote_alvo_open and _carregar_lote_em_sessao(lote_alvo_open):
+            st.toast(f"Lote #{abrir_lote_id} carregado no checklist!", icon=":material/checklist:")
+
+    # Barra de retomada de lotes já salvos / em andamento no banco
+    df_hist_np_top = data_manager.listar_historico_notas_perda()
+    if not df_hist_np_top.empty:
+        opcoes_retomar: dict[str, int] = {}
+        primeiro_pendente_lbl: str | None = None
+        for _, r_h in df_hist_np_top.iterrows():
+            try:
+                res_j = json.loads(r_h["resumo_json"]) if isinstance(r_h["resumo_json"], str) else (r_h["resumo_json"] or [])
+            except Exception:
+                res_j = []
+            try:
+                pay_j = json.loads(r_h["payload_json"]) if isinstance(r_h["payload_json"], str) else (r_h["payload_json"] or {})
+            except Exception:
+                pay_j = {}
+            s_m_h = npe.extrair_status_notas_do_historico(pay_j, res_j)
+            prog_h = npe.calcular_progresso_lote_perda(res_j, status_map=s_m_h)
+            tag_h = (
+                f"[CONCLUÍDO {prog_h['feitos_qtd']}/{prog_h['total_arquivos']}]"
+                if prog_h["concluido_total"]
+                else f"[PENDENTE {prog_h['feitos_qtd']}/{prog_h['total_arquivos']} • Falta R$ {prog_h['valor_pendente']:,.2f}]"
+            )
+            lbl_h = f"#{int(r_h['id'])} {tag_h} — {r_h['titulo']} ({str(r_h['data_registro'])[:10]})"
+            opcoes_retomar[lbl_h] = int(r_h["id"])
+            if not prog_h["concluido_total"] and primeiro_pendente_lbl is None:
+                primeiro_pendente_lbl = lbl_h
+
+        with st.expander(
+            f"Retomar Lote Salvo / Em Andamento ({len(opcoes_retomar)} no histórico)",
+            expanded=(primeiro_pendente_lbl is not None and "np_resultado" not in st.session_state),
+        ):
+            chaves_ret = list(opcoes_retomar.keys())
+            idx_ret_def = chaves_ret.index(primeiro_pendente_lbl) if primeiro_pendente_lbl in chaves_ret else 0
+            cr_sel, cr_btn = st.columns([7, 3], vertical_alignment="bottom")
+            with cr_sel:
+                sel_ret_lbl = st.selectbox(
+                    "Selecione um lote salvo para continuar marcando as notas lançadas:",
+                    options=chaves_ret,
+                    index=idx_ret_def,
+                    key="np_sel_retomar_lote",
+                )
+            with cr_btn:
+                if st.button("Carregar Checklist", type="primary", icon=":material/checklist:", width="stretch", key="btn_np_retomar_lote"):
+                    lote_sel = data_manager.obter_lote_nota_perda(opcoes_retomar[sel_ret_lbl])
+                    if lote_sel and _carregar_lote_em_sessao(lote_sel):
+                        st.toast("Checklist do lote carregado!", icon=":material/checklist:")
+                        st.rerun()
+                    else:
+                        st.warning("Não foi possível reconstruir as notas deste lote.")
+
     veio_caixaria = bool(st.session_state.pop("np_importar_caixaria", False))
     veio_pa = bool(st.session_state.pop("np_importar_reconciliacao_pa", False))
     tem_payload_pa = bool(st.session_state.get("np_reconciliacao_pa_payload"))
@@ -236,6 +345,10 @@ with tab_frac:
                         )
                         alvo_calc = float(valor_nota)
 
+                    status_inicial = {
+                        f"Nota_Perca_{i:03d}.txt": {"feito": False, "concluido_em": "", "obs": ""}
+                        for i in range(1, len(notas_geradas) + 1)
+                    }
                     st.session_state["np_resultado"] = {
                         "notas": notas_geradas,
                         "alvo": alvo_calc,
@@ -243,117 +356,319 @@ with tab_frac:
                         "origem": origem_tag,
                         "titulo": titulo_lote.strip(),
                         "modo": modo_sel,
+                        "status_map": status_inicial,
+                        "lote_id": None,
                     }
                     st.toast(f"{len(notas_geradas)} arquivo(s) gerado(s) com sucesso!", icon=":material/receipt:")
                 except ValueError as err:
                     st.error(str(err))
 
-        res_np = st.session_state.get("np_resultado")
-        if res_np and res_np.get("notas"):
-            notas = res_np["notas"]
-            alvo = res_np["alvo"]
-            tol_pct = res_np["tolerancia_pct"]
-            resumo_df = npe.gerar_resumo_notas(notas, alvo, tol_pct)
-            fora_tol = int((~resumo_df["Dentro da tolerância"]).sum())
-            val_tot_lote = float(resumo_df["Valor"].sum())
+    # --------------------------------------------------------------------------
+    # CHECKLIST PERSISTENTE & EXECUÇÃO DO LOTE FRACIONADO (FORA DO UPLOAD!)
+    # --------------------------------------------------------------------------
+    res_np = st.session_state.get("np_resultado")
+    if res_np and res_np.get("notas"):
+        notas = res_np["notas"]
+        alvo = float(res_np["alvo"])
+        tol_pct = float(res_np["tolerancia_pct"])
+        status_map = res_np.setdefault("status_map", {})
+        for idx_i in range(1, len(notas) + 1):
+            status_map.setdefault(f"Nota_Perca_{idx_i:03d}.txt", {"feito": False, "concluido_em": "", "obs": ""})
 
-            r1, r2, r3 = st.columns(3)
-            with r1:
-                styles.render_kpi_card("Arquivos Gerados", f"{len(notas)}", f"Modo: {res_np['modo']}")
-            with r2:
-                styles.render_kpi_card("Valor Total Processado", f"R$ {val_tot_lote:,.2f}", "Conferido em aritmética Decimal", accent=True, value_color="#34D399")
-            with r3:
-                styles.render_kpi_card(
-                    "Fora da Tolerância",
-                    f"{fora_tol}",
-                    "Normalmente apenas a última nota (saldo)" if fora_tol > 0 else "100% dentro da tolerância",
-                    value_color="#FBBF24" if fora_tol > 0 else "#34D399",
-                )
+        resumo_df = npe.gerar_resumo_notas(notas, alvo, tol_pct, status_map=status_map)
+        prog = npe.calcular_progresso_lote_perda(resumo_df, status_map=status_map)
+        fora_tol = int((~resumo_df["Dentro da tolerância"]).sum())
+        val_tot_lote = float(prog["valor_total"])
 
-            st.dataframe(
-                resumo_df,
+        st.divider()
+        lote_id_atual = res_np.get("lote_id")
+        badge_sync = (
+            f"Lote salvo `#{lote_id_atual}` — progresso salvo automaticamente no banco"
+            if lote_id_atual is not None
+            else "Rascunho atual — ao marcar qualquer nota como **Feito** o lote é salvo automaticamente"
+        )
+        st.markdown(f"##### Checklist de Lançamento no ERP — **{res_np.get('titulo') or 'Lote de Perda'}**")
+        st.caption(f"Origem: `{res_np.get('origem', '-')}` • Modo: `{res_np.get('modo', 'Fracionado')}` • {badge_sync}")
+
+        st.progress(
+            prog["progresso_pct"],
+            text=(
+                f"Progresso de emissão: {prog['feitos_qtd']} de {prog['total_arquivos']} nota(s) concluída(s) "
+                f"({prog['progresso_pct']*100:.1f}%) — Pendente: R$ {prog['valor_pendente']:,.2f}"
+            ),
+        )
+
+        r1, r2, r3, r4 = st.columns(4)
+        with r1:
+            styles.render_kpi_card(
+                "Notas Concluídas",
+                f"{prog['feitos_qtd']} / {prog['total_arquivos']}",
+                f"{prog['pendentes_qtd']} pendente(s) • Modo: {res_np['modo']}",
+                accent=prog["concluido_total"],
+                value_color="#34D399" if prog["concluido_total"] else "#38BDF8",
+            )
+        with r2:
+            styles.render_kpi_card(
+                "Valor Já Lançado",
+                f"R$ {prog['valor_feito']:,.2f}",
+                f"{prog['progresso_pct']*100:.1f}% de R$ {val_tot_lote:,.2f}",
+                accent=True,
+                value_color="#34D399",
+            )
+        with r3:
+            styles.render_kpi_card(
+                "Saldo Pendente no ERP",
+                f"R$ {prog['valor_pendente']:,.2f}",
+                "Falta importar no ERP" if prog["pendentes_qtd"] > 0 else "Lote 100% lançado!",
+                value_color="#FBBF24" if prog["pendentes_qtd"] > 0 else "#34D399",
+            )
+        with r4:
+            styles.render_kpi_card(
+                "Fora da Tolerância",
+                f"{fora_tol}",
+                "Normalmente apenas a última nota (saldo)" if fora_tol > 0 else "100% dentro da tolerância",
+                value_color="#FBBF24" if fora_tol > 0 else "#34D399",
+            )
+
+        st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
+
+        # Filtro de visualização + Ações em massa
+        c_fil, c_all, c_none = st.columns([6, 2, 2], vertical_alignment="bottom")
+        with c_fil:
+            opt_todas = f"Todas ({prog['total_arquivos']})"
+            opt_pend = f"Pendentes ({prog['pendentes_qtd']})"
+            opt_conc = f"Concluídas ({prog['feitos_qtd']})"
+            mapa_fil_tag = {opt_todas: "todas", opt_pend: "pendentes", opt_conc: "concluidas"}
+            tag_prev = st.session_state.get("np_filtro_tag", "todas")
+            def_fil_lbl = next((k for k, v in mapa_fil_tag.items() if v == tag_prev), opt_todas)
+            fil_raw = st.segmented_control(
+                "Filtrar notas do checklist:",
+                options=[opt_todas, opt_pend, opt_conc],
+                default=def_fil_lbl,
+                key="np_filtro_ctl",
+                width="stretch",
+            )
+            filtro_tag = mapa_fil_tag.get(fil_raw or def_fil_lbl, "todas")
+            st.session_state["np_filtro_tag"] = filtro_tag
+
+        with c_all:
+            if st.button("Marcar Todas", icon=":material/done_all:", width="stretch", key="btn_np_mark_all", disabled=prog["concluido_total"]):
+                carimbo = f"{reng.agora_br().strftime('%d/%m %H:%M')} ({operador})"
+                for arq_k in list(status_map.keys()):
+                    if not status_map[arq_k].get("feito"):
+                        status_map[arq_k]["feito"] = True
+                        status_map[arq_k]["concluido_em"] = carimbo
+                _persistir_checklist_lote(res_np)
+                st.toast("Todas as notas marcadas como feitas!", icon=":material/done_all:")
+                st.rerun()
+
+        with c_none:
+            if st.button("Desmarcar Todas", icon=":material/remove_done:", width="stretch", key="btn_np_unmark_all", disabled=(prog["feitos_qtd"] == 0)):
+                for arq_k in list(status_map.keys()):
+                    status_map[arq_k]["feito"] = False
+                    status_map[arq_k]["concluido_em"] = ""
+                _persistir_checklist_lote(res_np)
+                st.toast("Marcações redefinidas para pendente.", icon=":material/remove_done:")
+                st.rerun()
+
+        if filtro_tag == "pendentes":
+            df_check_view = resumo_df[~resumo_df["Feito"]].copy()
+        elif filtro_tag == "concluidas":
+            df_check_view = resumo_df[resumo_df["Feito"]].copy()
+        else:
+            df_check_view = resumo_df.copy()
+
+        if df_check_view.empty:
+            st.info(
+                "Nenhuma nota neste filtro. Alterne para **Todas** acima para ver o lote completo.",
+                title="Filtro sem registros",
+            )
+        else:
+            edited_check = st.data_editor(
+                df_check_view,
+                key=f"np_check_ed_{lote_id_atual or 'draft'}_{filtro_tag}",
                 width="stretch",
                 hide_index=True,
                 column_config={
-                    "Valor": st.column_config.NumberColumn("Valor (R$)", format="R$ %.2f"),
-                    "Diferença (%)": st.column_config.NumberColumn("Diferença (%)", format="%.2f%%"),
+                    "Feito": st.column_config.CheckboxColumn("Feito?", width="small", default=False),
+                    "Arquivo": st.column_config.TextColumn("Arquivo (.txt)", disabled=True, width="medium"),
+                    "Itens": st.column_config.NumberColumn("Itens", disabled=True, width="small"),
+                    "Valor": st.column_config.NumberColumn("Valor (R$)", disabled=True, format="R$ %.2f"),
+                    "Diferença (%)": st.column_config.NumberColumn("Diferença (%)", disabled=True, format="%.2f%%"),
+                    "Dentro da tolerância": st.column_config.CheckboxColumn("Na Tolerância", disabled=True, width="small"),
+                    "Concluído em": st.column_config.TextColumn("Concluído em", disabled=True, width="medium"),
+                    "Observação": st.column_config.TextColumn("Nº ERP / Obs.", width="medium", help="Opcional: anote o nº da nota gerada no ERP"),
                 },
-                alt="Resumo dos arquivos de nota de perda gerados",
+                alt="Checklist interativo das notas de perda geradas para marcar o que já foi lançado no ERP",
             )
 
-            with st.expander("Inspecionar conteúdo (.txt) de um arquivo gerado", expanded=False):
-                opcoes_arq = resumo_df["Arquivo"].tolist()
-                sel_arq_idx = st.selectbox(
-                    "Selecione o arquivo para conferência:",
-                    options=list(range(len(opcoes_arq))),
-                    format_func=lambda i: opcoes_arq[i],
-                    key="np_inspecionar_idx",
-                )
-                txt_preview = npe.gerar_txt_nota(notas[sel_arq_idx]).decode("utf-8")
-                st.code("\n".join(txt_preview.splitlines()[:80]), language="text")
+            houve_mudanca_check = False
+            carimbo_agora = f"{reng.agora_br().strftime('%d/%m %H:%M')} ({operador})"
+            for _, row_c in edited_check.iterrows():
+                arq_nome = str(row_c["Arquivo"])
+                novo_feito = bool(row_c.get("Feito", False))
+                nova_obs = str(row_c.get("Observação", "") or "").strip()
+                ant = status_map.get(arq_nome, {"feito": False, "concluido_em": "", "obs": ""})
+                ant_feito = bool(ant.get("feito", False))
+                ant_obs = str(ant.get("obs", "") or "").strip()
 
-            c_dl1, c_dl2, c_save_h = st.columns(3)
-            with c_dl1:
-                if len(notas) == 1:
-                    st.download_button(
-                        "Baixar Nota_Perca_001.txt",
-                        data=npe.gerar_txt_nota(notas[0]),
-                        file_name="Nota_Perca_001.txt",
-                        mime="text/plain",
-                        type="primary",
-                        icon=":material/download:",
-                        width="stretch",
-                        key="dl_np_txt_unico",
-                    )
+                if novo_feito != ant_feito or nova_obs != ant_obs:
+                    houve_mudanca_check = True
+                    novo_conc = ant.get("concluido_em", "")
+                    if novo_feito and not ant_feito:
+                        novo_conc = carimbo_agora
+                    elif not novo_feito and ant_feito:
+                        novo_conc = ""
+                    status_map[arq_nome] = {
+                        "feito": novo_feito,
+                        "concluido_em": novo_conc,
+                        "obs": nova_obs,
+                    }
+
+            if houve_mudanca_check:
+                ok_p, msg_p = _persistir_checklist_lote(res_np)
+                if ok_p:
+                    st.toast(msg_p, icon=":material/save:")
                 else:
-                    zip_bytes = npe.gerar_zip_notas_perda(notas, alvo, tol_pct, incluir_conferencia_xlsx=True)
-                    st.download_button(
-                        "Baixar Pacote Completo (.zip)",
-                        data=zip_bytes,
-                        file_name="Notas_Perda.zip",
-                        mime="application/zip",
-                        type="primary",
-                        icon=":material/download:",
-                        width="stretch",
-                        key="dl_np_zip",
-                    )
-            with c_dl2:
-                if len(notas) > 1:
-                    st.download_button(
-                        "Baixar Somente Conferência (.csv)",
-                        data=resumo_df.to_csv(index=False, sep=";").encode("utf-8"),
-                        file_name="Resumo_Notas_Perda.csv",
-                        mime="text/csv",
-                        icon=":material/download:",
-                        width="stretch",
-                        key="dl_np_csv",
-                    )
-            with c_save_h:
-                if st.button(
-                    "Arquivar Lote no Histórico",
-                    icon=":material/archive:",
+                    st.warning(msg_p)
+                st.rerun()
+
+        with st.expander("Inspecionar ou baixar uma nota individual (.txt)", expanded=False):
+            opcoes_arq = resumo_df["Arquivo"].tolist()
+
+            def _fmt_arq_ind(i: int) -> str:
+                nome_f = opcoes_arq[i]
+                feito_f = bool(status_map.get(nome_f, {}).get("feito", False))
+                val_f = float(resumo_df.iloc[i]["Valor"])
+                tag_f = "[FEITO]" if feito_f else "[PENDENTE]"
+                return f"{tag_f} {nome_f} — R$ {val_f:,.2f}"
+
+            sel_arq_idx = st.selectbox(
+                "Selecione o arquivo para conferência ou download avulso:",
+                options=list(range(len(opcoes_arq))),
+                format_func=_fmt_arq_ind,
+                key="np_inspecionar_idx",
+            )
+            nome_sel_ind = opcoes_arq[sel_arq_idx]
+            txt_bytes_ind = npe.gerar_txt_nota(notas[sel_arq_idx])
+            esta_feito_ind = bool(status_map.get(nome_sel_ind, {}).get("feito", False))
+
+            ci1, ci2 = st.columns(2)
+            with ci1:
+                st.download_button(
+                    f"Baixar {nome_sel_ind}",
+                    data=txt_bytes_ind,
+                    file_name=nome_sel_ind,
+                    mime="text/plain",
+                    type="primary",
+                    icon=":material/download:",
                     width="stretch",
-                    key="btn_arquivar_np_hist",
-                ):
-                    payload_ser = npe.serializar_notas_para_historico(notas)
-                    qtd_itens_tot = sum(len(n) for n in notas)
-                    ok_h, msg_h = data_manager.salvar_lote_nota_perda(
-                        titulo=res_np["titulo"] or "Lote de Perda",
-                        origem=res_np["origem"],
-                        operador=operador,
-                        qtd_arquivos=len(notas),
-                        qtd_itens=qtd_itens_tot,
-                        valor_total=val_tot_lote,
-                        valor_alvo=alvo,
-                        tolerancia_pct=tol_pct,
-                        resumo=resumo_df.to_dict(orient="records"),
-                        payload=payload_ser,
-                    )
-                    if ok_h:
-                        st.toast(msg_h, icon=":material/archive:")
-                        st.success(msg_h)
-                    else:
-                        st.error(msg_h)
+                    key=f"dl_np_ind_{sel_arq_idx}",
+                )
+            with ci2:
+                lbl_tog = "Reabrir como Pendente" if esta_feito_ind else "Marcar esta Nota como Feita"
+                ico_tog = ":material/undo:" if esta_feito_ind else ":material/check_circle:"
+                if st.button(lbl_tog, icon=ico_tog, width="stretch", key=f"btn_np_tog_ind_{sel_arq_idx}"):
+                    novo_st_ind = not esta_feito_ind
+                    status_map[nome_sel_ind] = {
+                        "feito": novo_st_ind,
+                        "concluido_em": f"{reng.agora_br().strftime('%d/%m %H:%M')} ({operador})" if novo_st_ind else "",
+                        "obs": status_map.get(nome_sel_ind, {}).get("obs", ""),
+                    }
+                    _persistir_checklist_lote(res_np)
+                    st.toast(f"{nome_sel_ind} {'marcada como feita' if novo_st_ind else 'reaberta como pendente'}!", icon=ico_tog)
+                    st.rerun()
+
+            txt_preview = txt_bytes_ind.decode("utf-8")
+            st.code("\n".join(txt_preview.splitlines()[:80]), language="text")
+
+        # Barra de downloads do pacote (Completo, Somente Pendentes, CSV e Salvar Lote)
+        c_dl1, c_dl_pend, c_dl2, c_save_h = st.columns(4)
+        with c_dl1:
+            if len(notas) == 1:
+                st.download_button(
+                    "Baixar Nota_Perca_001.txt",
+                    data=npe.gerar_txt_nota(notas[0]),
+                    file_name="Nota_Perca_001.txt",
+                    mime="text/plain",
+                    type="primary",
+                    icon=":material/download:",
+                    width="stretch",
+                    key="dl_np_txt_unico",
+                )
+            else:
+                zip_bytes = npe.gerar_zip_notas_perda(
+                    notas,
+                    alvo,
+                    tol_pct,
+                    incluir_conferencia_xlsx=True,
+                    status_map=status_map,
+                    somente_pendentes=False,
+                )
+                st.download_button(
+                    "Baixar Pacote Completo (.zip)",
+                    data=zip_bytes,
+                    file_name="Notas_Perda.zip",
+                    mime="application/zip",
+                    type="primary",
+                    icon=":material/download:",
+                    width="stretch",
+                    key="dl_np_zip",
+                )
+        with c_dl_pend:
+            pode_zip_pend = len(notas) > 1 and prog["pendentes_qtd"] > 0 and prog["feitos_qtd"] > 0
+            if pode_zip_pend:
+                zip_pend_bytes = npe.gerar_zip_notas_perda(
+                    notas,
+                    alvo,
+                    tol_pct,
+                    incluir_conferencia_xlsx=True,
+                    status_map=status_map,
+                    somente_pendentes=True,
+                )
+                st.download_button(
+                    f"Baixar Só Pendentes ({prog['pendentes_qtd']}) (.zip)",
+                    data=zip_pend_bytes,
+                    file_name="Notas_Perda_Pendentes.zip",
+                    mime="application/zip",
+                    icon=":material/pending_actions:",
+                    width="stretch",
+                    key="dl_np_zip_pend",
+                )
+            else:
+                st.button(
+                    "Baixar Só Pendentes (.zip)",
+                    icon=":material/pending_actions:",
+                    width="stretch",
+                    disabled=True,
+                    key="dl_np_zip_pend_dis",
+                    help="Disponível quando houver notas já marcadas como feitas e notas ainda pendentes.",
+                )
+        with c_dl2:
+            st.download_button(
+                "Baixar Conferência (.csv)",
+                data=resumo_df.to_csv(index=False, sep=";").encode("utf-8-sig"),
+                file_name="Resumo_Notas_Perda.csv",
+                mime="text/csv",
+                icon=":material/download:",
+                width="stretch",
+                key="dl_np_csv",
+            )
+        with c_save_h:
+            lbl_btn_save = "Atualizar Lote Salvo" if lote_id_atual is not None else "Arquivar Lote no Histórico"
+            if st.button(
+                lbl_btn_save,
+                icon=":material/archive:",
+                width="stretch",
+                key="btn_arquivar_np_hist",
+            ):
+                ok_h, msg_h = _persistir_checklist_lote(res_np)
+                if ok_h:
+                    st.toast(msg_h, icon=":material/archive:")
+                    st.success(msg_h)
+                    st.rerun()
+                else:
+                    st.error(msg_h)
 
 # ------------------------------------------------------------------------------
 # ABA 2: CONVERSOR RÁPIDO 2 COLUNAS -> .TXT

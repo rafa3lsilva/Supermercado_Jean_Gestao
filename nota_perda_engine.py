@@ -418,24 +418,111 @@ def gerar_resumo_notas(
     notas: list[pd.DataFrame],
     valor_nota: float,
     tolerancia_pct: float,
+    status_map: dict[str, dict[str, Any]] | None = None,
 ) -> pd.DataFrame:
-    """Gera tabela de conferência para cada nota gerada."""
+    """Gera tabela de conferência e checklist (Feito / Pendente) para cada nota gerada."""
     alvo = max(float(valor_nota), 0.01)
     tol = float(tolerancia_pct) / 100.0 if tolerancia_pct > 1 else float(tolerancia_pct)
+    s_map = status_map if isinstance(status_map, dict) else {}
     linhas = []
     for idx, nota in enumerate(notas, start=1):
+        nome = f"Nota_Perca_{idx:03d}.txt"
+        st_info = s_map.get(nome, {}) if isinstance(s_map.get(nome), dict) else {}
         total = float(sum(float(x) for x in nota["total"]))
         dif = abs(total - alvo) / alvo
         linhas.append(
             {
-                "Arquivo": f"Nota_Perca_{idx:03d}.txt",
+                "Feito": bool(st_info.get("feito", False)),
+                "Arquivo": nome,
                 "Itens": int(len(nota)),
                 "Valor": round(total, 2),
                 "Diferença (%)": round(dif * 100.0, 2),
                 "Dentro da tolerância": dif <= tol,
+                "Concluído em": str(st_info.get("concluido_em", "") or ""),
+                "Observação": str(st_info.get("obs", "") or ""),
             }
         )
     return pd.DataFrame(linhas)
+
+
+def extrair_status_notas_do_historico(
+    payload: dict[str, Any] | None = None,
+    resumo_list: list[dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Reconstrói o mapa de status {Arquivo: {feito, concluido_em, obs}} de forma retrocompatível."""
+    resultado: dict[str, dict[str, Any]] = {}
+    if isinstance(resumo_list, list):
+        for r in resumo_list:
+            if not isinstance(r, dict):
+                continue
+            arq = str(r.get("Arquivo", "") or "").strip()
+            if not arq:
+                continue
+            resultado[arq] = {
+                "feito": bool(r.get("Feito", False)),
+                "concluido_em": str(r.get("Concluído em", "") or ""),
+                "obs": str(r.get("Observação", "") or ""),
+            }
+
+    if isinstance(payload, dict) and isinstance(payload.get("status_notas"), dict):
+        for arq, info in payload["status_notas"].items():
+            if not isinstance(info, dict):
+                continue
+            resultado[str(arq)] = {
+                "feito": bool(info.get("feito", False)),
+                "concluido_em": str(info.get("concluido_em", "") or ""),
+                "obs": str(info.get("obs", "") or ""),
+            }
+    return resultado
+
+
+def calcular_progresso_lote_perda(
+    resumo_ou_df: list[dict[str, Any]] | pd.DataFrame,
+    status_map: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Calcula métricas de andamento (qtd feitas/pendentes e R$ lançado/pendente) de um lote."""
+    registros = (
+        resumo_ou_df.to_dict(orient="records")
+        if isinstance(resumo_ou_df, pd.DataFrame)
+        else (resumo_ou_df if isinstance(resumo_ou_df, list) else [])
+    )
+    s_map = status_map if isinstance(status_map, dict) else {}
+
+    total_arqs = len(registros)
+    feitos_qtd = 0
+    valor_total = 0.0
+    valor_feito = 0.0
+
+    for idx, r in enumerate(registros, start=1):
+        if not isinstance(r, dict):
+            continue
+        arq = str(r.get("Arquivo", f"Nota_Perca_{idx:03d}.txt") or f"Nota_Perca_{idx:03d}.txt")
+        val = float(r.get("Valor", 0.0) or 0.0)
+        if arq in s_map and isinstance(s_map[arq], dict):
+            feito = bool(s_map[arq].get("feito", False))
+        else:
+            feito = bool(r.get("Feito", False))
+        valor_total += val
+        if feito:
+            feitos_qtd += 1
+            valor_feito += val
+
+    pendentes_qtd = max(0, total_arqs - feitos_qtd)
+    valor_total = round(valor_total, 2)
+    valor_feito = round(valor_feito, 2)
+    valor_pendente = round(max(0.0, valor_total - valor_feito), 2)
+    progresso_pct = (feitos_qtd / total_arqs) if total_arqs > 0 else 0.0
+
+    return {
+        "total_arquivos": total_arqs,
+        "feitos_qtd": feitos_qtd,
+        "pendentes_qtd": pendentes_qtd,
+        "progresso_pct": progresso_pct,
+        "valor_total": valor_total,
+        "valor_feito": valor_feito,
+        "valor_pendente": valor_pendente,
+        "concluido_total": (total_arqs > 0 and pendentes_qtd == 0),
+    }
 
 
 def gerar_zip_notas_perda(
@@ -443,27 +530,50 @@ def gerar_zip_notas_perda(
     valor_nota: float,
     tolerancia_pct: float,
     incluir_conferencia_xlsx: bool = True,
+    status_map: dict[str, dict[str, Any]] | None = None,
+    somente_pendentes: bool = False,
 ) -> bytes:
-    """Empacota todos os arquivos .txt, Resumo.csv e Conferencia_Detalhada.xlsx em um .zip."""
+    """
+    Empacota os arquivos .txt, Resumo.csv e Conferencia_Detalhada.xlsx em um .zip.
+    Quando `somente_pendentes=True`, inclui apenas notas ainda não marcadas como feitas,
+    preservando rigorosamente a numeração original `Nota_Perca_XXX.txt`.
+    """
     memoria = io.BytesIO()
-    resumo_df = gerar_resumo_notas(notas, valor_nota, tolerancia_pct)
-    resumo_linhas = ["arquivo;quantidade_itens;valor_total;diferenca_percentual;dentro_tolerancia"]
+    s_map = status_map if isinstance(status_map, dict) else {}
+    resumo_full_df = gerar_resumo_notas(notas, valor_nota, tolerancia_pct, status_map=s_map)
+
+    if somente_pendentes:
+        resumo_df = resumo_full_df[~resumo_full_df["Feito"]].copy()
+        if resumo_df.empty:
+            raise ValueError("Todas as notas deste lote já estão marcadas como concluídas.")
+    else:
+        resumo_df = resumo_full_df
+
+    resumo_linhas = ["arquivo;status;quantidade_itens;valor_total;diferenca_percentual;dentro_tolerancia;concluido_em;observacao"]
     for _, row in resumo_df.iterrows():
         dentro = "SIM" if row["Dentro da tolerância"] else "NAO"
+        status_txt = "FEITO" if row["Feito"] else "PENDENTE"
+        obs_limpa = str(row.get("Observação", "") or "").replace(";", ",").replace("\n", " ")
+        conc_txt = str(row.get("Concluído em", "") or "").replace(";", ",")
         resumo_linhas.append(
-            f"{row['Arquivo']};{row['Itens']};{row['Valor']:.2f};{row['Diferença (%)']:.2f}%;{dentro}"
+            f"{row['Arquivo']};{status_txt};{row['Itens']};{row['Valor']:.2f};{row['Diferença (%)']:.2f}%;{dentro};{conc_txt};{obs_limpa}"
         )
 
     detalhes_rows: list[dict[str, Any]] = []
     with ZipFile(memoria, "w", ZIP_DEFLATED) as pacote:
         for idx, nota in enumerate(notas, start=1):
             nome = f"Nota_Perca_{idx:03d}.txt"
+            st_info = s_map.get(nome, {}) if isinstance(s_map.get(nome), dict) else {}
+            esta_feito = bool(st_info.get("feito", False))
+            if somente_pendentes and esta_feito:
+                continue
             pacote.writestr(nome, gerar_txt_nota(nota))
             if incluir_conferencia_xlsx:
                 for item in nota.itertuples(index=False):
                     detalhes_rows.append(
                         {
                             "Arquivo": nome,
+                            "Status": "FEITO" if esta_feito else "PENDENTE",
                             "Código": str(item.codigo),
                             "Descrição": getattr(item, "descricao", ""),
                             "Unidade": str(item.unidade),
@@ -486,8 +596,11 @@ def gerar_zip_notas_perda(
     return memoria.getvalue()
 
 
-def serializar_notas_para_historico(notas: list[pd.DataFrame]) -> dict[str, Any]:
-    """Serializa lista de notas para armazenamento compacto em JSON no banco."""
+def serializar_notas_para_historico(
+    notas: list[pd.DataFrame],
+    status_map: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Serializa lista de notas e checklist (status_notas) para armazenamento compacto em JSON no banco."""
     return {
         "notas": [
             [
@@ -502,7 +615,8 @@ def serializar_notas_para_historico(notas: list[pd.DataFrame]) -> dict[str, Any]
                 for r in nota.itertuples(index=False)
             ]
             for nota in notas
-        ]
+        ],
+        "status_notas": status_map if isinstance(status_map, dict) else {},
     }
 
 

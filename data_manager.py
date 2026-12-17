@@ -912,6 +912,125 @@ def salvar_lote_nota_perda(
         conn.close()
 
 
+def salvar_ou_atualizar_lote_nota_perda(
+    titulo: str,
+    origem: str,
+    operador: str,
+    qtd_arquivos: int,
+    qtd_itens: int,
+    valor_total: float,
+    valor_alvo: float,
+    tolerancia_pct: float,
+    resumo: list[dict[str, Any]],
+    payload: dict[str, Any],
+    lote_id: int | None = None,
+) -> tuple[bool, str, int | None]:
+    """
+    Insere um novo lote de Notas de Perda (retornando seu ID) ou atualiza in-place
+    o progresso/checklist de um lote já salvo (`lote_id`) sem duplicar registros no histórico.
+    """
+    titulo_limpo = titulo.strip() or f"Lote Perda {datetime.now(BRT).strftime('%d/%m/%Y %H:%M')}"
+    registro = {
+        "titulo": titulo_limpo,
+        "origem": origem.strip() or "Planilha",
+        "operador": operador.strip() or "Admin",
+        "qtd_arquivos": int(qtd_arquivos),
+        "qtd_itens": int(qtd_itens),
+        "valor_total": float(valor_total),
+        "valor_alvo": float(valor_alvo),
+        "tolerancia_pct": float(tolerancia_pct),
+        "resumo_json": json.dumps(resumo, ensure_ascii=False),
+        "payload_json": json.dumps(payload, ensure_ascii=False),
+    }
+
+    if is_supabase_rest():
+        url, _ = get_supabase_credentials()
+        try:
+            session = get_http_session()
+            if lote_id is not None:
+                r = session.patch(
+                    f"{url}/rest/v1/notas_perda_historico",
+                    params={"id": f"eq.{int(lote_id)}"},
+                    headers=_rest_headers("return=representation"),
+                    json={
+                        "titulo": registro["titulo"],
+                        "resumo_json": registro["resumo_json"],
+                        "payload_json": registro["payload_json"],
+                    },
+                    timeout=10,
+                )
+                if r.status_code in (200, 204):
+                    _set_sync_status("online")
+                    clear_caches()
+                    return True, "Progresso do lote atualizado no Supabase!", int(lote_id)
+
+            r_ins = session.post(
+                f"{url}/rest/v1/notas_perda_historico",
+                headers=_rest_headers("return=representation"),
+                json=registro,
+                timeout=10,
+            )
+            if r_ins.status_code in (200, 201):
+                _set_sync_status("online")
+                clear_caches()
+                rows_ins = r_ins.json() if r_ins.text else []
+                novo_id = int(rows_ins[0]["id"]) if isinstance(rows_ins, list) and rows_ins and "id" in rows_ins[0] else None
+                return True, "Lote salvo no Histórico de Notas de Perda (Supabase)!", novo_id
+            logger.warning("Erro Supabase salvar_ou_atualizar_lote_nota_perda (%s): %s", r_ins.status_code, r_ins.text)
+            return False, "Não foi possível gravar o lote no Supabase.", lote_id
+        except Exception as e:
+            logger.warning("Exceção Supabase salvar_ou_atualizar_lote_nota_perda: %s", e)
+            return False, "Falha de comunicação com o Supabase.", lote_id
+
+    init_db_once(DB_FILE)
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        if lote_id is not None:
+            cursor.execute(
+                """
+                UPDATE notas_perda_historico
+                SET titulo = ?, resumo_json = ?, payload_json = ?
+                WHERE id = ?
+                """,
+                (registro["titulo"], registro["resumo_json"], registro["payload_json"], int(lote_id)),
+            )
+            if cursor.rowcount > 0:
+                conn.commit()
+                clear_caches()
+                return True, "Progresso do lote atualizado com sucesso!", int(lote_id)
+
+        cursor.execute(
+            """
+            INSERT INTO notas_perda_historico (
+                titulo, origem, operador, qtd_arquivos, qtd_itens,
+                valor_total, valor_alvo, tolerancia_pct, resumo_json, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                registro["titulo"],
+                registro["origem"],
+                registro["operador"],
+                registro["qtd_arquivos"],
+                registro["qtd_itens"],
+                registro["valor_total"],
+                registro["valor_alvo"],
+                registro["tolerancia_pct"],
+                registro["resumo_json"],
+                registro["payload_json"],
+            ),
+        )
+        novo_id = int(cursor.lastrowid) if cursor.lastrowid is not None else None
+        conn.commit()
+        clear_caches()
+        return True, "Lote salvo no Histórico de Notas de Perda!", novo_id
+    except Exception as e:
+        logger.warning("Erro SQLite salvar_ou_atualizar_lote_nota_perda: %s", e)
+        return False, "Erro ao salvar lote de perda no banco local.", lote_id
+    finally:
+        conn.close()
+
+
 @st.cache_data(ttl="60s", max_entries=8)
 def _fetch_hist_perda_cached(db_key: str, use_supa: bool) -> pd.DataFrame:
     cols = [

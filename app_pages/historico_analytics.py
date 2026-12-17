@@ -240,22 +240,33 @@ with tab_perdas_hist:
     if df_np.empty:
         st.info("Nenhum lote de Nota de Perda arquivado até o momento. Gere um lote na página 'Inventário & Notas de Perda' e clique em 'Arquivar Lote no Histórico'.")
     else:
-        df_np_view = pd.DataFrame(
-            [
+        linhas_np_hist = []
+        for _, r in df_np.iterrows():
+            try:
+                res_j = json.loads(r["resumo_json"]) if isinstance(r["resumo_json"], str) else (r["resumo_json"] or [])
+            except Exception:
+                res_j = []
+            try:
+                pay_j = json.loads(r["payload_json"]) if isinstance(r["payload_json"], str) else (r["payload_json"] or {})
+            except Exception:
+                pay_j = {}
+            s_m_h = npe.extrair_status_notas_do_historico(pay_j, res_j)
+            prog_h = npe.calcular_progresso_lote_perda(res_j, status_map=s_m_h)
+            linhas_np_hist.append(
                 {
                     "ID": int(r["id"]),
                     "Título": r["titulo"],
                     "Origem": r["origem"],
                     "Operador": r["operador"] or "-",
                     "Arquivos (.txt)": int(r["qtd_arquivos"]),
+                    "Progresso ERP": f"{prog_h['feitos_qtd']}/{prog_h['total_arquivos']} ({prog_h['progresso_pct']*100:.0f}%)",
                     "Itens": int(r["qtd_itens"]),
                     "Valor Total (R$)": round(float(r["valor_total"]), 2),
                     "Alvo (R$)": round(float(r["valor_alvo"]), 2),
                     "Data": str(r["data_registro"])[:16],
                 }
-                for _, r in df_np.iterrows()
-            ]
-        )
+            )
+        df_np_view = pd.DataFrame(linhas_np_hist)
 
         chart_np = (
             alt.Chart(df_np_view.sort_values("ID"))
@@ -284,16 +295,29 @@ with tab_perdas_hist:
         lote_np = data_manager.obter_lote_nota_perda(sel_np_id)
 
         if lote_np:
-            c_np1, c_np2 = st.columns(2)
+            c_np_chk, c_np1, c_np2 = st.columns(3)
+            with c_np_chk:
+                if st.button(
+                    "Abrir Checklist p/ Continuar",
+                    type="primary",
+                    icon=":material/checklist:",
+                    width="stretch",
+                    key="btn_np_open_chk",
+                ):
+                    st.session_state["np_abrir_lote_id"] = int(sel_np_id)
+                    st.switch_page("app_pages/notas_perda.py")
             with c_np1:
-                if st.button("Reconstruir Pacote (.zip)", type="primary", icon=":material/download:", width="stretch", key="btn_np_rebuilt_zip"):
+                if st.button("Reconstruir Pacote (.zip)", icon=":material/download:", width="stretch", key="btn_np_rebuilt_zip"):
                     payload_np = json.loads(lote_np["payload_json"]) if isinstance(lote_np["payload_json"], str) else lote_np["payload_json"]
+                    resumo_np_l = json.loads(lote_np["resumo_json"]) if isinstance(lote_np["resumo_json"], str) else (lote_np["resumo_json"] or [])
+                    s_map_rec = npe.extrair_status_notas_do_historico(payload_np, resumo_np_l)
                     notas_rec = npe.reconstruir_notas_do_historico(payload_np)
                     if notas_rec:
                         st.session_state["_np_hist_zip"] = npe.gerar_zip_notas_perda(
                             notas_rec,
                             float(lote_np.get("valor_alvo", 1000.0) or 1000.0),
                             float(lote_np.get("tolerancia_pct", 20.0) or 20.0),
+                            status_map=s_map_rec,
                         )
                     else:
                         st.warning("Este registro não possui itens detalhados para reconstrução.")

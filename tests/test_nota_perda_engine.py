@@ -121,6 +121,98 @@ class TestNotaPerdaEngine(unittest.TestCase):
         self.assertIn("Arquivo_Origem", df_u.columns)
         self.assertTrue(len(xlsx_u) > 0)
 
+    def test_checklist_progresso_e_zip_somente_pendentes_preserva_nomes(self) -> None:
+        state = reng.get_default_state()
+        df_cx, _ = npe.preparar_dados_da_caixaria(state)
+        notas = npe.fracionar_notas_perda(df_cx, valor_nota=150.0)
+        self.assertGreaterEqual(len(notas), 3)
+
+        status_map = {
+            "Nota_Perca_001.txt": {"feito": True, "concluido_em": "17/12 16:40 (Admin)", "obs": "NF 9001"},
+            "Nota_Perca_002.txt": {"feito": False, "concluido_em": "", "obs": ""},
+            "Nota_Perca_003.txt": {"feito": False, "concluido_em": "", "obs": ""},
+        }
+        resumo_df = npe.gerar_resumo_notas(notas, 150.0, 20.0, status_map=status_map)
+        self.assertTrue(bool(resumo_df.iloc[0]["Feito"]))
+        self.assertEqual(resumo_df.iloc[0]["Observação"], "NF 9001")
+
+        prog = npe.calcular_progresso_lote_perda(resumo_df, status_map=status_map)
+        self.assertEqual(prog["feitos_qtd"], 1)
+        self.assertEqual(prog["pendentes_qtd"], len(notas) - 1)
+        self.assertGreater(prog["valor_feito"], 0.0)
+        self.assertGreater(prog["valor_pendente"], 0.0)
+        self.assertAlmostEqual(prog["valor_feito"] + prog["valor_pendente"], prog["valor_total"], places=2)
+
+        # Serialização + extração retrocompatível
+        payload = npe.serializar_notas_para_historico(notas, status_map=status_map)
+        status_rec = npe.extrair_status_notas_do_historico(payload, resumo_df.to_dict(orient="records"))
+        self.assertTrue(status_rec["Nota_Perca_001.txt"]["feito"])
+        self.assertEqual(status_rec["Nota_Perca_001.txt"]["obs"], "NF 9001")
+
+        # ZIP somente pendentes deve excluir Nota_Perca_001.txt e preservar numeração Nota_Perca_002.txt!
+        zip_pend = npe.gerar_zip_notas_perda(notas, 150.0, 20.0, status_map=status_map, somente_pendentes=True)
+        with ZipFile(io.BytesIO(zip_pend), "r") as zf:
+            nomes = zf.namelist()
+            self.assertNotIn("Nota_Perca_001.txt", nomes)
+            self.assertIn("Nota_Perca_002.txt", nomes)
+            self.assertIn("Resumo.csv", nomes)
+            self.assertIn("Conferencia_Detalhada.xlsx", nomes)
+
+    def test_salvar_ou_atualizar_lote_nota_perda_sem_duplicar(self) -> None:
+        import os
+        import tempfile
+        import data_manager
+
+        orig_db = data_manager.DB_FILE
+        orig_dis = os.environ.get("DISABLE_SUPABASE")
+        os.environ["DISABLE_SUPABASE"] = "1"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_manager.DB_FILE = os.path.join(tmpdir, "test_np_upd.db")
+            data_manager.clear_caches()
+            data_manager.init_db()
+            try:
+                ok1, _, lid = data_manager.salvar_ou_atualizar_lote_nota_perda(
+                    titulo="Lote Checklist Teste",
+                    origem="Caixaria",
+                    operador="Admin",
+                    qtd_arquivos=2,
+                    qtd_itens=4,
+                    valor_total=300.0,
+                    valor_alvo=150.0,
+                    tolerancia_pct=20.0,
+                    resumo=[{"Feito": False, "Arquivo": "Nota_Perca_001.txt", "Valor": 150.0}],
+                    payload={"notas": [], "status_notas": {"Nota_Perca_001.txt": {"feito": False}}},
+                    lote_id=None,
+                )
+                self.assertTrue(ok1)
+                self.assertIsNotNone(lid)
+
+                ok2, _, lid2 = data_manager.salvar_ou_atualizar_lote_nota_perda(
+                    titulo="Lote Checklist Teste",
+                    origem="Caixaria",
+                    operador="Admin",
+                    qtd_arquivos=2,
+                    qtd_itens=4,
+                    valor_total=300.0,
+                    valor_alvo=150.0,
+                    tolerancia_pct=20.0,
+                    resumo=[{"Feito": True, "Arquivo": "Nota_Perca_001.txt", "Valor": 150.0}],
+                    payload={"notas": [], "status_notas": {"Nota_Perca_001.txt": {"feito": True, "obs": "NF 10"}}},
+                    lote_id=lid,
+                )
+                self.assertTrue(ok2)
+                self.assertEqual(lid2, lid)
+                df_h = data_manager.listar_historico_notas_perda()
+                self.assertEqual(len(df_h), 1)
+                self.assertIn("NF 10", df_h.iloc[0]["payload_json"])
+            finally:
+                data_manager.DB_FILE = orig_db
+                if orig_dis is None:
+                    os.environ.pop("DISABLE_SUPABASE", None)
+                else:
+                    os.environ["DISABLE_SUPABASE"] = orig_dis
+                data_manager.clear_caches()
+
 
 if __name__ == "__main__":
     unittest.main()

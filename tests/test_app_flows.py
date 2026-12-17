@@ -149,6 +149,28 @@ class TestAppFlows(unittest.TestCase):
         nfs = at.session_state["rend_state"]["desossas"]["PA_MASTERBOI"]["nfs_ciclo"]
         self.assertTrue(any(nf["numero_nf"] == "NF-99001" for nf in nfs))
 
+    def test_admin_fraciona_notas_perda_e_marca_checklist(self) -> None:
+        at = self._login("Gerência (Admin)", self._admin_pw)
+        at.switch_page("app_pages/notas_perda.py").run(timeout=15)
+        self.assertFalse(at.exception)
+
+        # Seleciona origem Caixaria (já possui perdas semente) e fraciona por R$ 150,00
+        at.get("segmented_control")[0].set_value("Importar Perdas da Caixaria (1 clique)").run(timeout=15)
+        self.assertFalse(at.exception)
+        at.number_input(key="np_valor_alvo").set_value(150.0)
+        at.button(key="btn_proc_np").click().run(timeout=15)
+        self.assertFalse(at.exception)
+
+        res_np = at.session_state["np_resultado"]
+        self.assertGreaterEqual(len(res_np["notas"]), 2)
+
+        # Marca todas como feitas via botão rápido e verifica persistência automática do lote_id
+        at.button(key="btn_np_mark_all").click().run(timeout=15)
+        self.assertFalse(at.exception)
+        res_pos = at.session_state["np_resultado"]
+        self.assertIsNotNone(res_pos["lote_id"])
+        self.assertTrue(all(v["feito"] for v in res_pos["status_map"].values()))
+
 
 if __name__ == "__main__":
     unittest.main()
