@@ -226,6 +226,19 @@ def require_admin() -> None:
 
 def render_login_gate() -> None:
     """Renderiza a tela de login corporativa com escolha de perfil e proteção anti-bruteforce."""
+    st.markdown(
+        """
+        <style>
+            section[data-testid="stSidebar"],
+            div[data-testid="stSidebarNav"],
+            div[data-testid="stSidebarCollapsedControl"],
+            div[data-testid="collapsedControl"] {
+                display: none !important;
+            }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
     creds = get_configured_credentials()
     logout_reason = st.session_state.pop("_auth_logout_reason", "")
 

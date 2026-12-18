@@ -68,11 +68,13 @@ class TestAppFlows(unittest.TestCase):
 
     def test_login_invalido_bloqueia_acesso(self) -> None:
         at = AppTest.from_file("../app.py", default_timeout=15).run(timeout=15)
+        self.assertEqual(len(at.sidebar), 0)
         at.text_input(key="login_senha_in").set_value("senha_errada")
         at.form_submit_button[0].click().run(timeout=15)
         self.assertFalse(at.exception)
         self.assertTrue(at.error)
         self.assertFalse(at.session_state["autenticado"])
+        self.assertEqual(len(at.sidebar), 0)
 
     def test_operador_nao_ve_financeiro_nem_paginas_admin(self) -> None:
         at = self._login("Balança / Açougue (Operador)", self._oper_pw)

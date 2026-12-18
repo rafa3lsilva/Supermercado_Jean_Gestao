@@ -830,8 +830,115 @@ def clear_nota_fiscal() -> tuple[bool, str]:
 
 
 # ==============================================================================
-# HISTÓRICO DE LOTES DE NOTAS DE PERDA
+# HISTÓRICO DE LOTES DE NOTAS DE PERDA (COM FALLBACK CLOUD EM rendimento_estado)
 # ==============================================================================
+
+_HIST_PERDA_COLS = [
+    "id", "titulo", "origem", "operador", "qtd_arquivos", "qtd_itens",
+    "valor_total", "valor_alvo", "tolerancia_pct", "resumo_json", "payload_json", "data_registro",
+]
+
+
+def _listar_perdas_cloud_fallback() -> pd.DataFrame:
+    """Lê os lotes de Notas de Perda armazenados no fallback cloud (rendimento_estado)."""
+    import rendimento_engine as reng
+
+    state = reng.load_state()
+    lista = state.get("notas_perda_historico_cloud", [])
+    if not isinstance(lista, list) or not lista:
+        return pd.DataFrame(columns=_HIST_PERDA_COLS)
+    rows_norm = []
+    for item in lista:
+        if not isinstance(item, dict):
+            continue
+        rows_norm.append({c: item.get(c) for c in _HIST_PERDA_COLS})
+    if not rows_norm:
+        return pd.DataFrame(columns=_HIST_PERDA_COLS)
+    df = pd.DataFrame(rows_norm)[_HIST_PERDA_COLS]
+    return df.sort_values("id", ascending=False).reset_index(drop=True)
+
+
+def _upsert_perda_cloud_fallback(
+    registro: dict[str, Any],
+    lote_id: int | None = None,
+    operador: str = "",
+) -> tuple[bool, str, int | None]:
+    """Grava ou atualiza um lote de Notas de Perda dentro de rendimento_estado (Supabase HTTP 200)."""
+    import rendimento_engine as reng
+
+    id_holder: list[int] = []
+    agora_iso = datetime.now(BRT).strftime("%Y-%m-%d %H:%M:%S")
+
+    def _mut(s: dict[str, Any]) -> None:
+        lista = s.setdefault("notas_perda_historico_cloud", [])
+        if not isinstance(lista, list):
+            lista = []
+            s["notas_perda_historico_cloud"] = lista
+
+        if lote_id is not None:
+            for item in lista:
+                if isinstance(item, dict) and int(item.get("id", -1)) == int(lote_id):
+                    item["titulo"] = registro["titulo"]
+                    item["resumo_json"] = registro["resumo_json"]
+                    item["payload_json"] = registro["payload_json"]
+                    item["qtd_arquivos"] = registro["qtd_arquivos"]
+                    item["qtd_itens"] = registro["qtd_itens"]
+                    item["valor_total"] = registro["valor_total"]
+                    item["valor_alvo"] = registro["valor_alvo"]
+                    item["tolerancia_pct"] = registro["tolerancia_pct"]
+                    id_holder.append(int(lote_id))
+                    return
+
+        max_id = max((int(it.get("id", 0) or 0) for it in lista if isinstance(it, dict)), default=0)
+        novo_id = max_id + 1
+        novo_reg = dict(registro)
+        novo_reg["id"] = novo_id
+        novo_reg["data_registro"] = agora_iso
+        lista.insert(0, novo_reg)
+        # Mantém os 25 lotes mais recentes para manter rendimento_estado leve
+        if len(lista) > 25:
+            del lista[25:]
+        id_holder.append(novo_id)
+
+    fresh, ok, _ = reng.update_state_atomic(_mut, operador=operador or registro.get("operador", "Admin"))
+    try:
+        if "rend_state" in st.session_state:
+            st.session_state["rend_state"] = fresh
+    except Exception:
+        pass
+    clear_caches()
+    id_res = id_holder[0] if id_holder else lote_id
+    if ok:
+        return True, "Progresso do lote sincronizado na nuvem (Supabase)!", id_res
+    return True, "Progresso do lote salvo localmente (contingência).", id_res
+
+
+def _excluir_perda_cloud_fallback(id_lote: int) -> tuple[bool, str]:
+    import rendimento_engine as reng
+
+    removido = [False]
+
+    def _mut(s: dict[str, Any]) -> None:
+        lista = s.get("notas_perda_historico_cloud", [])
+        if not isinstance(lista, list):
+            return
+        antes = len(lista)
+        s["notas_perda_historico_cloud"] = [
+            it for it in lista if not (isinstance(it, dict) and int(it.get("id", -1)) == int(id_lote))
+        ]
+        removido[0] = len(s["notas_perda_historico_cloud"]) < antes
+
+    fresh, _, _ = reng.update_state_atomic(_mut, operador="Admin")
+    try:
+        if "rend_state" in st.session_state:
+            st.session_state["rend_state"] = fresh
+    except Exception:
+        pass
+    clear_caches()
+    if removido[0]:
+        return True, "Lote de perda excluído do histórico!"
+    return False, "Lote não encontrado para exclusão."
+
 
 def salvar_lote_nota_perda(
     titulo: str,
@@ -872,6 +979,9 @@ def salvar_lote_nota_perda(
                 _set_sync_status("online")
                 clear_caches()
                 return True, "Lote salvo no Histórico de Notas de Perda (Supabase)!"
+            if r.status_code == 404:
+                ok_fb, msg_fb, _ = _upsert_perda_cloud_fallback(registro, lote_id=None, operador=operador)
+                return ok_fb, msg_fb
             logger.warning("Erro Supabase salvar_lote_nota_perda (%s): %s", r.status_code, r.text)
             return False, "Não foi possível gravar o lote no Supabase. Verifique se a tabela notas_perda_historico foi criada."
         except Exception as e:
@@ -963,6 +1073,8 @@ def salvar_ou_atualizar_lote_nota_perda(
                     _set_sync_status("online")
                     clear_caches()
                     return True, "Progresso do lote atualizado no Supabase!", int(lote_id)
+                if r.status_code == 404:
+                    return _upsert_perda_cloud_fallback(registro, lote_id=lote_id, operador=operador)
 
             r_ins = session.post(
                 f"{url}/rest/v1/notas_perda_historico",
@@ -976,6 +1088,8 @@ def salvar_ou_atualizar_lote_nota_perda(
                 rows_ins = r_ins.json() if r_ins.text else []
                 novo_id = int(rows_ins[0]["id"]) if isinstance(rows_ins, list) and rows_ins and "id" in rows_ins[0] else None
                 return True, "Lote salvo no Histórico de Notas de Perda (Supabase)!", novo_id
+            if r_ins.status_code == 404:
+                return _upsert_perda_cloud_fallback(registro, lote_id=lote_id, operador=operador)
             logger.warning("Erro Supabase salvar_ou_atualizar_lote_nota_perda (%s): %s", r_ins.status_code, r_ins.text)
             return False, "Não foi possível gravar o lote no Supabase.", lote_id
         except Exception as e:
@@ -1050,6 +1164,8 @@ def _fetch_hist_perda_cached(db_key: str, use_supa: bool) -> pd.DataFrame:
                 _set_sync_status("online")
                 rows = r.json()
                 return pd.DataFrame(rows)[cols] if rows else pd.DataFrame(columns=cols)
+            if r.status_code == 404:
+                return _listar_perdas_cloud_fallback()
             logger.warning("Supabase listar_historico_notas_perda status %s", r.status_code)
         except Exception as e:
             logger.warning("Supabase listar_historico_notas_perda falha: %s", e)
@@ -1095,6 +1211,8 @@ def excluir_lote_nota_perda(id_lote: int) -> tuple[bool, str]:
                 _set_sync_status("online")
                 clear_caches()
                 return True, "Lote de perda excluído do histórico!"
+            if r.status_code == 404:
+                return _excluir_perda_cloud_fallback(id_lote)
             return False, "Não foi possível excluir o lote no Supabase."
         except Exception as e:
             logger.warning("Exceção excluir_lote_nota_perda: %s", e)

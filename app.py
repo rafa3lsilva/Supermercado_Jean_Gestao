@@ -12,7 +12,7 @@ st.set_page_config(
     page_title="Supermercado Jean - Gestão Integrada",
     page_icon="🥩",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="expanded" if st.session_state.get("autenticado", False) else "collapsed",
 )
 
 styles.inject_global_css()
@@ -32,7 +32,11 @@ if auth.check_session_timeout():
     st.rerun()
 
 if not auth.is_authenticated():
-    auth.render_login_gate()
+    login_page = st.navigation(
+        [st.Page(auth.render_login_gate, title="Acesso ao Sistema", icon=":material/lock:")],
+        position="hidden",
+    )
+    login_page.run()
     st.stop()
 
 auth.touch_session()

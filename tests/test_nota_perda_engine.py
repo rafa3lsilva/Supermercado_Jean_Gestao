@@ -215,6 +215,68 @@ class TestNotaPerdaEngine(unittest.TestCase):
                     os.environ["DISABLE_SUPABASE"] = orig_dis
                 data_manager.clear_caches()
 
+    def test_fallback_cloud_rendimento_estado_quando_tabela_perda_404(self) -> None:
+        import os
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        import data_manager
+
+        orig_db = data_manager.DB_FILE
+        orig_reng_db = reng.DB_FILE
+        orig_dis = os.environ.get("DISABLE_SUPABASE")
+        os.environ["DISABLE_SUPABASE"] = "1"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = os.path.join(tmpdir, "test_fb_cloud.db")
+            data_manager.DB_FILE = tmp_db
+            reng.DB_FILE = tmp_db
+            data_manager.clear_caches()
+            reng.clear_state_cache()
+            data_manager.init_db()
+            reng.init_rendimento_tables()
+            try:
+                fake_resp_404 = MagicMock(status_code=404, text="Not Found")
+                fake_session = MagicMock()
+                fake_session.post.return_value = fake_resp_404
+                fake_session.patch.return_value = fake_resp_404
+                fake_session.get.return_value = fake_resp_404
+                fake_session.delete.return_value = fake_resp_404
+
+                with patch.object(data_manager, "is_supabase_rest", return_value=True), \
+                     patch.object(data_manager, "get_supabase_credentials", return_value=("https://fake.supabase.co", "key")), \
+                     patch.object(data_manager, "get_http_session", return_value=fake_session):
+                    ok1, _, lid = data_manager.salvar_ou_atualizar_lote_nota_perda(
+                        titulo="Lote Fallback Cloud",
+                        origem="Planilha",
+                        operador="Admin",
+                        qtd_arquivos=2,
+                        qtd_itens=4,
+                        valor_total=200.0,
+                        valor_alvo=100.0,
+                        tolerancia_pct=20.0,
+                        resumo=[{"Feito": False, "Arquivo": "Nota_Perca_001.txt", "Valor": 100.0}],
+                        payload={"notas": [], "status_notas": {"Nota_Perca_001.txt": {"feito": False}}, "filtro_checklist": "pendentes"},
+                        lote_id=None,
+                    )
+                    self.assertTrue(ok1)
+                    self.assertEqual(lid, 1)
+
+                    df_h = data_manager.listar_historico_notas_perda()
+                    self.assertEqual(len(df_h), 1)
+                    self.assertIn("pendentes", df_h.iloc[0]["payload_json"])
+
+                    ok_del, _ = data_manager.excluir_lote_nota_perda(1)
+                    self.assertTrue(ok_del)
+                    self.assertTrue(data_manager.listar_historico_notas_perda().empty)
+            finally:
+                data_manager.DB_FILE = orig_db
+                reng.DB_FILE = orig_reng_db
+                if orig_dis is None:
+                    os.environ.pop("DISABLE_SUPABASE", None)
+                else:
+                    os.environ["DISABLE_SUPABASE"] = orig_dis
+                data_manager.clear_caches()
+                reng.clear_state_cache()
+
 
 if __name__ == "__main__":
     unittest.main()
