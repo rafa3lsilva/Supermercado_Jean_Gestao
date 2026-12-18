@@ -596,11 +596,22 @@ def gerar_zip_notas_perda(
     return memoria.getvalue()
 
 
+def extrair_filtro_checklist_do_historico(payload: dict[str, Any] | None = None) -> str:
+    """Retorna o filtro de checklist salvo ('todas', 'pendentes' ou 'concluidas'), com fallback seguro."""
+    if isinstance(payload, dict):
+        val = str(payload.get("filtro_checklist", "") or "").strip().lower()
+        if val in ("todas", "pendentes", "concluidas"):
+            return val
+    return "todas"
+
+
 def serializar_notas_para_historico(
     notas: list[pd.DataFrame],
     status_map: dict[str, dict[str, Any]] | None = None,
+    filtro_checklist: str = "todas",
 ) -> dict[str, Any]:
-    """Serializa lista de notas e checklist (status_notas) para armazenamento compacto em JSON no banco."""
+    """Serializa lista de notas, checklist (status_notas) e filtro ativo para armazenamento em JSON no banco."""
+    filtro_norm = filtro_checklist if filtro_checklist in ("todas", "pendentes", "concluidas") else "todas"
     return {
         "notas": [
             [
@@ -617,6 +628,7 @@ def serializar_notas_para_historico(
             for nota in notas
         ],
         "status_notas": status_map if isinstance(status_map, dict) else {},
+        "filtro_checklist": filtro_norm,
     }
 
 

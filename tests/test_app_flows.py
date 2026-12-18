@@ -163,11 +163,25 @@ class TestAppFlows(unittest.TestCase):
 
         res_np = at.session_state["np_resultado"]
         self.assertGreaterEqual(len(res_np["notas"]), 2)
+        self.assertIsNotNone(res_np["lote_id"])
+
+        # Alterna o filtro para "pendentes"
+        at.get("segmented_control")[2].set_value("pendentes").run(timeout=15)
+        self.assertFalse(at.exception)
+        self.assertEqual(at.session_state["np_resultado"]["filtro_tag"], "pendentes")
+
+        # Simula fechar a página e abrir uma nova sessão do navegador: lote e filtro "pendentes" devem voltar!
+        at_nova = self._login("Gerência (Admin)", self._admin_pw)
+        at_nova.switch_page("app_pages/notas_perda.py").run(timeout=15)
+        self.assertFalse(at_nova.exception)
+        self.assertIn("np_resultado", at_nova.session_state)
+        self.assertEqual(at_nova.session_state["np_resultado"]["filtro_tag"], "pendentes")
+        self.assertEqual(at_nova.session_state["np_filtro_ctl"], "pendentes")
 
         # Marca todas como feitas via botão rápido e verifica persistência automática do lote_id
-        at.button(key="btn_np_mark_all").click().run(timeout=15)
-        self.assertFalse(at.exception)
-        res_pos = at.session_state["np_resultado"]
+        at_nova.button(key="btn_np_mark_all").click().run(timeout=15)
+        self.assertFalse(at_nova.exception)
+        res_pos = at_nova.session_state["np_resultado"]
         self.assertIsNotNone(res_pos["lote_id"])
         self.assertTrue(all(v["feito"] for v in res_pos["status_map"].values()))
 

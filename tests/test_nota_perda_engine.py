@@ -143,11 +143,13 @@ class TestNotaPerdaEngine(unittest.TestCase):
         self.assertGreater(prog["valor_pendente"], 0.0)
         self.assertAlmostEqual(prog["valor_feito"] + prog["valor_pendente"], prog["valor_total"], places=2)
 
-        # Serialização + extração retrocompatível
-        payload = npe.serializar_notas_para_historico(notas, status_map=status_map)
+        # Serialização + extração retrocompatível (status + filtro)
+        payload = npe.serializar_notas_para_historico(notas, status_map=status_map, filtro_checklist="pendentes")
         status_rec = npe.extrair_status_notas_do_historico(payload, resumo_df.to_dict(orient="records"))
         self.assertTrue(status_rec["Nota_Perca_001.txt"]["feito"])
         self.assertEqual(status_rec["Nota_Perca_001.txt"]["obs"], "NF 9001")
+        self.assertEqual(npe.extrair_filtro_checklist_do_historico(payload), "pendentes")
+        self.assertEqual(npe.extrair_filtro_checklist_do_historico({}), "todas")
 
         # ZIP somente pendentes deve excluir Nota_Perca_001.txt e preservar numeração Nota_Perca_002.txt!
         zip_pend = npe.gerar_zip_notas_perda(notas, 150.0, 20.0, status_map=status_map, somente_pendentes=True)

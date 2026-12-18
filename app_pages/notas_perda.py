@@ -45,6 +45,7 @@ with tab_frac:
         if not notas_rec:
             return False
         s_map = npe.extrair_status_notas_do_historico(payload_np, resumo_np)
+        filtro_salvo = npe.extrair_filtro_checklist_do_historico(payload_np)
         for idx_n in range(1, len(notas_rec) + 1):
             nome_n = f"Nota_Perca_{idx_n:03d}.txt"
             s_map.setdefault(nome_n, {"feito": False, "concluido_em": "", "obs": ""})
@@ -56,8 +57,12 @@ with tab_frac:
             "titulo": str(lote_dict.get("titulo", "Lote de Perda") or "Lote de Perda"),
             "modo": "Arquivo Único" if len(notas_rec) == 1 else "Fracionado",
             "status_map": s_map,
+            "filtro_tag": filtro_salvo,
             "lote_id": int(lote_dict["id"]),
         }
+        st.session_state["np_filtro_tag"] = filtro_salvo
+        st.session_state["np_filtro_ctl"] = filtro_salvo
+        st.session_state["np_ocultar_autoload"] = False
         return True
 
     def _persistir_checklist_lote(res_obj: dict) -> tuple[bool, str]:
@@ -65,8 +70,9 @@ with tab_frac:
         alvo_l = float(res_obj["alvo"])
         tol_l = float(res_obj["tolerancia_pct"])
         s_map_l = res_obj.setdefault("status_map", {})
+        filtro_l = str(res_obj.get("filtro_tag", "todas") or "todas")
         resumo_atual_df = npe.gerar_resumo_notas(notas_l, alvo_l, tol_l, status_map=s_map_l)
-        payload_ser = npe.serializar_notas_para_historico(notas_l, status_map=s_map_l)
+        payload_ser = npe.serializar_notas_para_historico(notas_l, status_map=s_map_l, filtro_checklist=filtro_l)
         ok_s, msg_s, novo_id = data_manager.salvar_ou_atualizar_lote_nota_perda(
             titulo=res_obj.get("titulo") or "Lote de Perda",
             origem=res_obj.get("origem") or "Planilha",
@@ -84,6 +90,9 @@ with tab_frac:
             res_obj["lote_id"] = int(novo_id)
         return ok_s, msg_s
 
+    veio_caixaria = bool(st.session_state.pop("np_importar_caixaria", False))
+    veio_pa = bool(st.session_state.pop("np_importar_reconciliacao_pa", False))
+
     # Abertura direta vinda da página Histórico & Analytics
     abrir_lote_id = st.session_state.pop("np_abrir_lote_id", None)
     if abrir_lote_id is not None:
@@ -96,6 +105,7 @@ with tab_frac:
     if not df_hist_np_top.empty:
         opcoes_retomar: dict[str, int] = {}
         primeiro_pendente_lbl: str | None = None
+        primeiro_pendente_id: int | None = None
         for _, r_h in df_hist_np_top.iterrows():
             try:
                 res_j = json.loads(r_h["resumo_json"]) if isinstance(r_h["resumo_json"], str) else (r_h["resumo_json"] or [])
@@ -116,6 +126,19 @@ with tab_frac:
             opcoes_retomar[lbl_h] = int(r_h["id"])
             if not prog_h["concluido_total"] and primeiro_pendente_lbl is None:
                 primeiro_pendente_lbl = lbl_h
+                primeiro_pendente_id = int(r_h["id"])
+
+        # Auto-restauração ao reabrir a página após fechar o navegador (mantendo marcações e filtro!)
+        if (
+            "np_resultado" not in st.session_state
+            and not veio_caixaria
+            and not veio_pa
+            and not st.session_state.get("np_ocultar_autoload", False)
+        ):
+            id_auto = primeiro_pendente_id if primeiro_pendente_id is not None else int(df_hist_np_top.iloc[0]["id"])
+            lote_auto = data_manager.obter_lote_nota_perda(id_auto)
+            if lote_auto:
+                _carregar_lote_em_sessao(lote_auto)
 
         with st.expander(
             f"Retomar Lote Salvo / Em Andamento ({len(opcoes_retomar)} no histórico)",
@@ -140,8 +163,6 @@ with tab_frac:
                     else:
                         st.warning("Não foi possível reconstruir as notas deste lote.")
 
-    veio_caixaria = bool(st.session_state.pop("np_importar_caixaria", False))
-    veio_pa = bool(st.session_state.pop("np_importar_reconciliacao_pa", False))
     tem_payload_pa = bool(st.session_state.get("np_reconciliacao_pa_payload"))
 
     opcoes_origem = [
@@ -349,7 +370,7 @@ with tab_frac:
                         f"Nota_Perca_{i:03d}.txt": {"feito": False, "concluido_em": "", "obs": ""}
                         for i in range(1, len(notas_geradas) + 1)
                     }
-                    st.session_state["np_resultado"] = {
+                    novo_res = {
                         "notas": notas_geradas,
                         "alvo": alvo_calc,
                         "tolerancia_pct": float(tolerancia_pct),
@@ -357,9 +378,16 @@ with tab_frac:
                         "titulo": titulo_lote.strip(),
                         "modo": modo_sel,
                         "status_map": status_inicial,
+                        "filtro_tag": "todas",
                         "lote_id": None,
                     }
-                    st.toast(f"{len(notas_geradas)} arquivo(s) gerado(s) com sucesso!", icon=":material/receipt:")
+                    _persistir_checklist_lote(novo_res)
+                    st.session_state["np_resultado"] = novo_res
+                    st.session_state["np_filtro_tag"] = "todas"
+                    st.session_state["np_filtro_ctl"] = "todas"
+                    st.session_state["np_ocultar_autoload"] = False
+                    st.toast(f"{len(notas_geradas)} arquivo(s) gerado(s) e salvo(s) no checklist!", icon=":material/receipt:")
+                    st.rerun()
                 except ValueError as err:
                     st.error(str(err))
 
@@ -383,12 +411,19 @@ with tab_frac:
         st.divider()
         lote_id_atual = res_np.get("lote_id")
         badge_sync = (
-            f"Lote salvo `#{lote_id_atual}` — progresso salvo automaticamente no banco"
+            f"Lote salvo `#{lote_id_atual}` — checklist e filtro salvos automaticamente no banco"
             if lote_id_atual is not None
-            else "Rascunho atual — ao marcar qualquer nota como **Feito** o lote é salvo automaticamente"
+            else "Rascunho atual — ao marcar qualquer nota ou alterar o filtro o lote é salvo automaticamente"
         )
-        st.markdown(f"##### Checklist de Lançamento no ERP — **{res_np.get('titulo') or 'Lote de Perda'}**")
-        st.caption(f"Origem: `{res_np.get('origem', '-')}` • Modo: `{res_np.get('modo', 'Fracionado')}` • {badge_sync}")
+        c_chk_h, c_chk_close = st.columns([8, 2], vertical_alignment="center")
+        with c_chk_h:
+            st.markdown(f"##### Checklist de Lançamento no ERP — **{res_np.get('titulo') or 'Lote de Perda'}**")
+            st.caption(f"Origem: `{res_np.get('origem', '-')}` • Modo: `{res_np.get('modo', 'Fracionado')}` • {badge_sync}")
+        with c_chk_close:
+            if st.button("Ocultar da Tela", icon=":material/close:", width="stretch", key="btn_np_fechar_tela"):
+                st.session_state.pop("np_resultado", None)
+                st.session_state["np_ocultar_autoload"] = True
+                st.rerun()
 
         st.progress(
             prog["progresso_pct"],
@@ -432,24 +467,32 @@ with tab_frac:
 
         st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
 
-        # Filtro de visualização + Ações em massa
+        # Filtro de visualização (opções fixas + format_func p/ nunca perder seleção) + Ações em massa
         c_fil, c_all, c_none = st.columns([6, 2, 2], vertical_alignment="bottom")
         with c_fil:
-            opt_todas = f"Todas ({prog['total_arquivos']})"
-            opt_pend = f"Pendentes ({prog['pendentes_qtd']})"
-            opt_conc = f"Concluídas ({prog['feitos_qtd']})"
-            mapa_fil_tag = {opt_todas: "todas", opt_pend: "pendentes", opt_conc: "concluidas"}
-            tag_prev = st.session_state.get("np_filtro_tag", "todas")
-            def_fil_lbl = next((k for k, v in mapa_fil_tag.items() if v == tag_prev), opt_todas)
+            filtro_salvo_lote = str(res_np.get("filtro_tag", "todas") or "todas")
+            if filtro_salvo_lote not in ("todas", "pendentes", "concluidas"):
+                filtro_salvo_lote = "todas"
+            if st.session_state.get("np_filtro_ctl") not in ("todas", "pendentes", "concluidas"):
+                st.session_state["np_filtro_ctl"] = filtro_salvo_lote
+
+            labels_fil = {
+                "todas": f"Todas ({prog['total_arquivos']})",
+                "pendentes": f"Pendentes ({prog['pendentes_qtd']})",
+                "concluidas": f"Concluídas ({prog['feitos_qtd']})",
+            }
             fil_raw = st.segmented_control(
                 "Filtrar notas do checklist:",
-                options=[opt_todas, opt_pend, opt_conc],
-                default=def_fil_lbl,
+                options=["todas", "pendentes", "concluidas"],
+                format_func=lambda tag: labels_fil[tag],
                 key="np_filtro_ctl",
                 width="stretch",
             )
-            filtro_tag = mapa_fil_tag.get(fil_raw or def_fil_lbl, "todas")
+            filtro_tag = fil_raw if fil_raw in ("todas", "pendentes", "concluidas") else filtro_salvo_lote
             st.session_state["np_filtro_tag"] = filtro_tag
+            if filtro_tag != filtro_salvo_lote:
+                res_np["filtro_tag"] = filtro_tag
+                _persistir_checklist_lote(res_np)
 
         with c_all:
             if st.button("Marcar Todas", icon=":material/done_all:", width="stretch", key="btn_np_mark_all", disabled=prog["concluido_total"]):
