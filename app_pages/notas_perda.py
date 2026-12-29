@@ -9,7 +9,7 @@ import streamlit as st
 import data_manager
 import nota_perda_engine as npe
 import rendimento_engine as reng
-from core import auth, styles
+from core import auth, dialogs, styles
 
 auth.require_admin()
 operador = auth.current_operator()
@@ -32,6 +32,75 @@ tab_frac, tab_2col, tab_unif = st.tabs(
 # ABA 1: FRACIONADOR & INTEGRAÇÃO COM CAIXARIA + HISTÓRICO
 # ------------------------------------------------------------------------------
 with tab_frac:
+    # Flags one-shot pós-exclusão processadas antes de qualquer widget ser instanciado
+    if st.session_state.pop("np_reset_filtro_ctl", False):
+        st.session_state.pop("np_filtro_ctl", None)
+    if st.session_state.pop("np_reset_retomar_sel", False):
+        st.session_state.pop("np_sel_retomar_lote", None)
+    focar_upload_excel = bool(st.session_state.pop("np_focar_upload_excel", False))
+
+    def _eh_lote_planilha(origem: str) -> bool:
+        norm = str(origem or "").strip().lower()
+        return norm in ("planilha", "excel", "upload") or ("planilha" in norm) or ("excel" in norm)
+
+    def _abrir_dialogo_exclusao_excel(
+        *,
+        lote_id: int | None,
+        titulo: str,
+        origem: str,
+        qtd_arquivos: int,
+        qtd_itens: int,
+        valor_total: float,
+        feitos_qtd: int,
+        valor_ja_lancado: float,
+        key_suffix: str,
+    ) -> None:
+        resumo_prog_txt = f"{feitos_qtd}/{qtd_arquivos}"
+
+        def _confirmar(motivo: str, obs: str) -> None:
+            ok_ex, msg_ex = data_manager.excluir_lote_nota_perda_com_historico(
+                lote_id=lote_id,
+                titulo=titulo,
+                origem=origem,
+                operador=operador,
+                motivo=motivo,
+                observacao=obs,
+                qtd_arquivos=qtd_arquivos,
+                qtd_itens=qtd_itens,
+                valor_total=valor_total,
+                notas_concluidas=resumo_prog_txt,
+                valor_ja_lancado=valor_ja_lancado,
+            )
+            if ok_ex:
+                st.session_state["np_reset_retomar_sel"] = True
+                res_atual = st.session_state.get("np_resultado")
+                mesmo_ativo = False
+                if isinstance(res_atual, dict):
+                    if lote_id is None and res_atual.get("lote_id") is None:
+                        mesmo_ativo = True
+                    elif lote_id is not None and res_atual.get("lote_id") is not None:
+                        mesmo_ativo = int(res_atual["lote_id"]) == int(lote_id)
+                if mesmo_ativo or lote_id is None:
+                    st.session_state.pop("np_resultado", None)
+                    st.session_state.pop("np_filtro_tag", None)
+                    st.session_state["np_reset_filtro_ctl"] = True
+                    st.session_state["np_ocultar_autoload"] = True
+                    st.session_state["np_focar_upload_excel"] = True
+                    st.session_state["np_upload_ver"] = int(st.session_state.get("np_upload_ver", 0)) + 1
+                st.toast(msg_ex, icon=":material/delete:")
+            else:
+                st.error(msg_ex)
+
+        dialogs.dialog_excluir_lote_perda_excel(
+            titulo_lote=titulo,
+            origem=origem,
+            resumo_progresso=resumo_prog_txt,
+            valor_total=valor_total,
+            valor_ja_lancado=valor_ja_lancado,
+            on_confirmar=_confirmar,
+            key_suffix=key_suffix,
+        )
+
     def _carregar_lote_em_sessao(lote_dict: dict) -> bool:
         try:
             payload_np = json.loads(lote_dict["payload_json"]) if isinstance(lote_dict["payload_json"], str) else (lote_dict["payload_json"] or {})
@@ -104,6 +173,7 @@ with tab_frac:
     df_hist_np_top = data_manager.listar_historico_notas_perda()
     if not df_hist_np_top.empty:
         opcoes_retomar: dict[str, int] = {}
+        meta_retomar: dict[int, dict] = {}
         primeiro_pendente_lbl: str | None = None
         primeiro_pendente_id: int | None = None
         for _, r_h in df_hist_np_top.iterrows():
@@ -122,11 +192,23 @@ with tab_frac:
                 if prog_h["concluido_total"]
                 else f"[PENDENTE {prog_h['feitos_qtd']}/{prog_h['total_arquivos']} • Falta R$ {prog_h['valor_pendente']:,.2f}]"
             )
-            lbl_h = f"#{int(r_h['id'])} {tag_h} — {r_h['titulo']} ({str(r_h['data_registro'])[:10]})"
-            opcoes_retomar[lbl_h] = int(r_h["id"])
+            origem_r = str(r_h.get("origem", "Planilha") or "Planilha")
+            lid_r = int(r_h["id"])
+            lbl_h = f"#{lid_r} [{origem_r}] {tag_h} — {r_h['titulo']} ({str(r_h['data_registro'])[:10]})"
+            opcoes_retomar[lbl_h] = lid_r
+            meta_retomar[lid_r] = {
+                "id": lid_r,
+                "titulo": str(r_h.get("titulo", "Lote de Perda") or "Lote de Perda"),
+                "origem": origem_r,
+                "qtd_arquivos": int(prog_h["total_arquivos"]),
+                "qtd_itens": int(r_h.get("qtd_itens", 0) or 0),
+                "valor_total": float(prog_h["valor_total"]),
+                "feitos_qtd": int(prog_h["feitos_qtd"]),
+                "valor_ja_lancado": float(prog_h["valor_feito"]),
+            }
             if not prog_h["concluido_total"] and primeiro_pendente_lbl is None:
                 primeiro_pendente_lbl = lbl_h
-                primeiro_pendente_id = int(r_h["id"])
+                primeiro_pendente_id = lid_r
 
         # Auto-restauração ao reabrir a página após fechar o navegador (mantendo marcações e filtro!)
         if (
@@ -146,7 +228,7 @@ with tab_frac:
         ):
             chaves_ret = list(opcoes_retomar.keys())
             idx_ret_def = chaves_ret.index(primeiro_pendente_lbl) if primeiro_pendente_lbl in chaves_ret else 0
-            cr_sel, cr_btn = st.columns([7, 3], vertical_alignment="bottom")
+            cr_sel, cr_btn, cr_del = st.columns([6, 2, 2], vertical_alignment="bottom")
             with cr_sel:
                 sel_ret_lbl = st.selectbox(
                     "Selecione um lote salvo para continuar marcando as notas lançadas:",
@@ -154,6 +236,7 @@ with tab_frac:
                     index=idx_ret_def,
                     key="np_sel_retomar_lote",
                 )
+            meta_sel = meta_retomar[opcoes_retomar[sel_ret_lbl]]
             with cr_btn:
                 if st.button("Carregar Checklist", type="primary", icon=":material/checklist:", width="stretch", key="btn_np_retomar_lote"):
                     lote_sel = data_manager.obter_lote_nota_perda(opcoes_retomar[sel_ret_lbl])
@@ -162,10 +245,35 @@ with tab_frac:
                         st.rerun()
                     else:
                         st.warning("Não foi possível reconstruir as notas deste lote.")
+            with cr_del:
+                eh_excel_ret = _eh_lote_planilha(meta_sel["origem"])
+                if st.button(
+                    "Excluir Lote (Excel)",
+                    icon=":material/delete:",
+                    width="stretch",
+                    key="btn_np_excluir_retomar",
+                    disabled=not eh_excel_ret,
+                    help=(
+                        "Exclui este lote importado via Excel e registra no Histórico de Exclusões."
+                        if eh_excel_ret
+                        else "Disponível apenas para lotes criados via arquivo Excel/Planilha."
+                    ),
+                ):
+                    _abrir_dialogo_exclusao_excel(
+                        lote_id=meta_sel["id"],
+                        titulo=meta_sel["titulo"],
+                        origem=meta_sel["origem"],
+                        qtd_arquivos=meta_sel["qtd_arquivos"],
+                        qtd_itens=meta_sel["qtd_itens"],
+                        valor_total=meta_sel["valor_total"],
+                        feitos_qtd=meta_sel["feitos_qtd"],
+                        valor_ja_lancado=meta_sel["valor_ja_lancado"],
+                        key_suffix=f"ret_{meta_sel['id']}",
+                    )
 
     tem_payload_pa = bool(st.session_state.get("np_reconciliacao_pa_payload"))
     tem_lote_ativo_tela = bool(st.session_state.get("np_resultado", {}).get("notas"))
-    expandir_gerador = (not tem_lote_ativo_tela) or veio_caixaria or veio_pa
+    expandir_gerador = (not tem_lote_ativo_tela) or veio_caixaria or veio_pa or focar_upload_excel
 
     with st.expander(
         "Gerar Novo Lote de Perdas (Upload de Planilha / Caixaria / Ponta de Agulha)",
@@ -176,7 +284,10 @@ with tab_frac:
             "Importar Perdas da Caixaria (1 clique)",
             "Importar Quebra Residual — Ponta de Agulha (1 clique)",
         ]
-        if veio_pa:
+        if focar_upload_excel:
+            default_origem = "Upload de Planilha (.xlsx / .xls)"
+            st.session_state["np_origem_ctl"] = default_origem
+        elif veio_pa:
             default_origem = "Importar Quebra Residual — Ponta de Agulha (1 clique)"
         elif veio_caixaria:
             default_origem = "Importar Perdas da Caixaria (1 clique)"
@@ -234,7 +345,7 @@ with tab_frac:
             up_plan = st.file_uploader(
                 "Selecione a planilha de faltas / inventário (.xlsx ou .xls):",
                 type=["xlsx", "xls"],
-                key="np_upload_bruto",
+                key=f"np_upload_bruto_{int(st.session_state.get('np_upload_ver', 0))}",
             )
             if up_plan is not None:
                 try:
@@ -423,10 +534,35 @@ with tab_frac:
             if lote_id_atual is not None
             else "Rascunho atual — ao marcar qualquer nota ou alterar o filtro o lote é salvo automaticamente"
         )
-        c_chk_h, c_chk_close = st.columns([8, 2], vertical_alignment="center")
+        eh_lote_excel_ativo = _eh_lote_planilha(res_np.get("origem", ""))
+        if eh_lote_excel_ativo:
+            c_chk_h, c_chk_del, c_chk_close = st.columns([6, 2, 2], vertical_alignment="center")
+        else:
+            c_chk_h, c_chk_close = st.columns([8, 2], vertical_alignment="center")
+            c_chk_del = None
         with c_chk_h:
             st.markdown(f"##### Checklist de Lançamento no ERP — **{res_np.get('titulo') or 'Lote de Perda'}**")
             st.caption(f"Origem: `{res_np.get('origem', '-')}` • Modo: `{res_np.get('modo', 'Fracionado')}` • {badge_sync}")
+        if c_chk_del is not None:
+            with c_chk_del:
+                if st.button(
+                    "Excluir Lote (Excel)",
+                    icon=":material/delete:",
+                    width="stretch",
+                    key="btn_np_excluir_lote_ativo",
+                    help="Exclui este lote gerado via Excel para corrigir o arquivo e registra a ação no Histórico de Exclusões.",
+                ):
+                    _abrir_dialogo_exclusao_excel(
+                        lote_id=lote_id_atual,
+                        titulo=str(res_np.get("titulo") or "Lote de Perda"),
+                        origem=str(res_np.get("origem") or "Planilha"),
+                        qtd_arquivos=len(notas),
+                        qtd_itens=sum(len(n) for n in notas),
+                        valor_total=val_tot_lote,
+                        feitos_qtd=int(prog["feitos_qtd"]),
+                        valor_ja_lancado=float(prog["valor_feito"]),
+                        key_suffix=f"ativo_{lote_id_atual or 'draft'}",
+                    )
         with c_chk_close:
             if st.button("Ocultar da Tela", icon=":material/close:", width="stretch", key="btn_np_fechar_tela"):
                 st.session_state.pop("np_resultado", None)
@@ -720,6 +856,51 @@ with tab_frac:
                     st.rerun()
                 else:
                     st.error(msg_h)
+
+    # --------------------------------------------------------------------------
+    # HISTÓRICO DE EXCLUSÕES / ALTERAÇÕES DE LOTES (EXCEL)
+    # --------------------------------------------------------------------------
+    df_exc_np = data_manager.listar_historico_exclusoes_notas_perda()
+    with st.expander(
+        f"Histórico de Exclusões / Alterações de Lotes (Excel) ({len(df_exc_np)})",
+        expanded=False,
+    ):
+        if df_exc_np.empty:
+            st.caption("Nenhum lote importado via Excel foi excluído ou alterado até o momento.")
+        else:
+            df_exc_view = pd.DataFrame(
+                {
+                    "Data/Hora": df_exc_np["data_exclusao"].astype(str).str.slice(0, 16),
+                    "Lote #": df_exc_np["lote_id_original"].apply(lambda v: f"#{int(v)}" if pd.notna(v) else "Rascunho"),
+                    "Título": df_exc_np["titulo"].astype(str),
+                    "Motivo": df_exc_np["motivo"].astype(str),
+                    "Observação": df_exc_np["observacao"].fillna("").astype(str).replace("", "-"),
+                    "Operador": df_exc_np["operador"].fillna("-").astype(str),
+                    "Arquivos": df_exc_np["qtd_arquivos"].fillna(0).astype(int),
+                    "Progresso Anterior": df_exc_np["notas_concluidas"].fillna("0/0").astype(str),
+                    "Valor Total (R$)": df_exc_np["valor_total"].fillna(0.0).astype(float).round(2),
+                    "Já Lançado (R$)": df_exc_np["valor_ja_lancado"].fillna(0.0).astype(float).round(2),
+                }
+            )
+            st.dataframe(
+                df_exc_view,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "Valor Total (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
+                    "Já Lançado (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
+                },
+                alt="Histórico de exclusões e alterações de lotes de notas de perda criados via Excel",
+            )
+            st.download_button(
+                "Baixar Histórico de Exclusões (.csv)",
+                data=df_exc_view.to_csv(index=False, sep=";").encode("utf-8-sig"),
+                file_name="Historico_Exclusoes_Lotes_Perda.csv",
+                mime="text/csv",
+                icon=":material/download:",
+                width="stretch",
+                key="dl_np_hist_exclusoes_csv",
+            )
 
 # ------------------------------------------------------------------------------
 # ABA 2: CONVERSOR RÁPIDO 2 COLUNAS -> .TXT

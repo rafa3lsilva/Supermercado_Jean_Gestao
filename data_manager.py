@@ -196,6 +196,26 @@ def init_db() -> None:
         )
         """
     )
+
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS notas_perda_exclusoes_historico (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            lote_id_original INTEGER,
+            titulo TEXT NOT NULL,
+            origem TEXT NOT NULL DEFAULT 'Planilha',
+            operador TEXT NOT NULL DEFAULT '',
+            motivo TEXT NOT NULL DEFAULT '',
+            observacao TEXT NOT NULL DEFAULT '',
+            qtd_arquivos INTEGER NOT NULL DEFAULT 0,
+            qtd_itens INTEGER NOT NULL DEFAULT 0,
+            valor_total REAL NOT NULL DEFAULT 0.0,
+            notas_concluidas TEXT NOT NULL DEFAULT '0/0',
+            valor_ja_lancado REAL NOT NULL DEFAULT 0.0,
+            data_exclusao TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
     conn.commit()
 
     cursor.execute("SELECT COUNT(*) FROM produtos")
@@ -218,6 +238,7 @@ def clear_caches() -> None:
     _fetch_produtos_cached.clear()
     _fetch_nota_fiscal_cached.clear()
     _fetch_hist_perda_cached.clear()
+    _fetch_hist_exclusoes_perda_cached.clear()
 
 
 def identificar_fator_padrao(descricao: str) -> float:
@@ -838,6 +859,11 @@ _HIST_PERDA_COLS = [
     "valor_total", "valor_alvo", "tolerancia_pct", "resumo_json", "payload_json", "data_registro",
 ]
 
+_HIST_EXCLUSAO_PERDA_COLS = [
+    "id", "lote_id_original", "titulo", "origem", "operador", "motivo", "observacao",
+    "qtd_arquivos", "qtd_itens", "valor_total", "notas_concluidas", "valor_ja_lancado", "data_exclusao",
+]
+
 
 def _listar_perdas_cloud_fallback() -> pd.DataFrame:
     """Lê os lotes de Notas de Perda armazenados no fallback cloud (rendimento_estado)."""
@@ -1233,6 +1259,216 @@ def excluir_lote_nota_perda(id_lote: int) -> tuple[bool, str]:
 
 
 # ==============================================================================
+# HISTÓRICO DE EXCLUSÕES / ALTERAÇÕES DE LOTES DE PERDA (COM FALLBACK CLOUD)
+# ==============================================================================
+
+def _listar_exclusoes_perda_cloud_fallback() -> pd.DataFrame:
+    """Lê o histórico de exclusões de lotes de Notas de Perda no fallback cloud (rendimento_estado)."""
+    import rendimento_engine as reng
+
+    state = reng.load_state()
+    lista = state.get("notas_perda_exclusoes_cloud", [])
+    if not isinstance(lista, list) or not lista:
+        return pd.DataFrame(columns=_HIST_EXCLUSAO_PERDA_COLS)
+    rows_norm = [{c: item.get(c) for c in _HIST_EXCLUSAO_PERDA_COLS} for item in lista if isinstance(item, dict)]
+    if not rows_norm:
+        return pd.DataFrame(columns=_HIST_EXCLUSAO_PERDA_COLS)
+    df = pd.DataFrame(rows_norm)[_HIST_EXCLUSAO_PERDA_COLS]
+    return df.sort_values("id", ascending=False).reset_index(drop=True)
+
+
+def _registrar_exclusao_perda_cloud_fallback(
+    registro: dict[str, Any],
+    operador: str = "",
+) -> tuple[bool, str]:
+    """Grava registro de exclusão/alteração em rendimento_estado (Supabase HTTP 200)."""
+    import rendimento_engine as reng
+
+    agora_iso = datetime.now(BRT).strftime("%Y-%m-%d %H:%M:%S")
+
+    def _mut(s: dict[str, Any]) -> None:
+        lista = s.setdefault("notas_perda_exclusoes_cloud", [])
+        if not isinstance(lista, list):
+            lista = []
+            s["notas_perda_exclusoes_cloud"] = lista
+        max_id = max((int(it.get("id", 0) or 0) for it in lista if isinstance(it, dict)), default=0)
+        novo_reg = dict(registro)
+        novo_reg["id"] = max_id + 1
+        novo_reg["data_exclusao"] = agora_iso
+        lista.insert(0, novo_reg)
+        if len(lista) > 100:
+            del lista[100:]
+
+    fresh, ok, _ = reng.update_state_atomic(_mut, operador=operador or registro.get("operador", "Admin"))
+    try:
+        if "rend_state" in st.session_state:
+            st.session_state["rend_state"] = fresh
+    except Exception:
+        pass
+    clear_caches()
+    if ok:
+        return True, "Exclusão registrada no Histórico de Exclusões (Supabase)!"
+    return True, "Exclusão registrada localmente (contingência)."
+
+
+def registrar_exclusao_lote_nota_perda(
+    lote_id_original: int | None,
+    titulo: str,
+    origem: str,
+    operador: str,
+    motivo: str,
+    observacao: str = "",
+    qtd_arquivos: int = 0,
+    qtd_itens: int = 0,
+    valor_total: float = 0.0,
+    notas_concluidas: str = "0/0",
+    valor_ja_lancado: float = 0.0,
+) -> tuple[bool, str]:
+    """Registra um evento de exclusão/alteração de lote de Nota de Perda para auditoria."""
+    registro = {
+        "lote_id_original": int(lote_id_original) if lote_id_original is not None else None,
+        "titulo": (titulo or "Lote de Perda").strip(),
+        "origem": (origem or "Planilha").strip(),
+        "operador": (operador or "Admin").strip(),
+        "motivo": (motivo or "Exclusão manual").strip(),
+        "observacao": (observacao or "").strip(),
+        "qtd_arquivos": int(qtd_arquivos or 0),
+        "qtd_itens": int(qtd_itens or 0),
+        "valor_total": float(valor_total or 0.0),
+        "notas_concluidas": str(notas_concluidas or "0/0").strip(),
+        "valor_ja_lancado": float(valor_ja_lancado or 0.0),
+    }
+
+    if is_supabase_rest():
+        url, _ = get_supabase_credentials()
+        try:
+            r = get_http_session().post(
+                f"{url}/rest/v1/notas_perda_exclusoes_historico",
+                headers=_rest_headers(),
+                json=registro,
+                timeout=10,
+            )
+            if r.status_code in (200, 201):
+                _set_sync_status("online")
+                clear_caches()
+                return True, "Exclusão registrada no Histórico de Exclusões (Supabase)!"
+            if r.status_code == 404:
+                return _registrar_exclusao_perda_cloud_fallback(registro, operador=operador)
+            logger.warning("Erro Supabase registrar_exclusao_lote_nota_perda (%s): %s", r.status_code, r.text)
+            return False, "Não foi possível registrar a exclusão no Supabase."
+        except Exception as e:
+            logger.warning("Exceção Supabase registrar_exclusao_lote_nota_perda: %s", e)
+            return False, "Falha de comunicação com o Supabase."
+
+    init_db_once(DB_FILE)
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            INSERT INTO notas_perda_exclusoes_historico (
+                lote_id_original, titulo, origem, operador, motivo, observacao,
+                qtd_arquivos, qtd_itens, valor_total, notas_concluidas, valor_ja_lancado
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                registro["lote_id_original"],
+                registro["titulo"],
+                registro["origem"],
+                registro["operador"],
+                registro["motivo"],
+                registro["observacao"],
+                registro["qtd_arquivos"],
+                registro["qtd_itens"],
+                registro["valor_total"],
+                registro["notas_concluidas"],
+                registro["valor_ja_lancado"],
+            ),
+        )
+        conn.commit()
+        clear_caches()
+        return True, "Exclusão registrada no Histórico de Exclusões!"
+    except Exception as e:
+        logger.warning("Erro SQLite registrar_exclusao_lote_nota_perda: %s", e)
+        return False, "Erro ao registrar exclusão no banco local."
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl="60s", max_entries=8)
+def _fetch_hist_exclusoes_perda_cached(db_key: str, use_supa: bool) -> pd.DataFrame:
+    if use_supa:
+        url, _ = get_supabase_credentials()
+        try:
+            r = get_http_session().get(
+                f"{url}/rest/v1/notas_perda_exclusoes_historico",
+                params={"select": ",".join(_HIST_EXCLUSAO_PERDA_COLS), "order": "id.desc"},
+                headers=_rest_headers(),
+                timeout=8,
+            )
+            if r.status_code == 200:
+                _set_sync_status("online")
+                rows = r.json()
+                return pd.DataFrame(rows)[_HIST_EXCLUSAO_PERDA_COLS] if rows else pd.DataFrame(columns=_HIST_EXCLUSAO_PERDA_COLS)
+            if r.status_code == 404:
+                return _listar_exclusoes_perda_cloud_fallback()
+            logger.warning("Supabase listar_historico_exclusoes_notas_perda status %s", r.status_code)
+        except Exception as e:
+            logger.warning("Supabase listar_historico_exclusoes_notas_perda falha: %s", e)
+
+    init_db_once(db_key)
+    conn = get_connection()
+    try:
+        return pd.read_sql_query(
+            f"SELECT {', '.join(_HIST_EXCLUSAO_PERDA_COLS)} FROM notas_perda_exclusoes_historico ORDER BY id DESC",
+            conn,
+        )
+    except Exception:
+        return pd.DataFrame(columns=_HIST_EXCLUSAO_PERDA_COLS)
+    finally:
+        conn.close()
+
+
+def listar_historico_exclusoes_notas_perda() -> pd.DataFrame:
+    return _fetch_hist_exclusoes_perda_cached(DB_FILE, is_supabase_rest()).copy()
+
+
+def excluir_lote_nota_perda_com_historico(
+    lote_id: int | None,
+    titulo: str,
+    origem: str,
+    operador: str,
+    motivo: str,
+    observacao: str = "",
+    qtd_arquivos: int = 0,
+    qtd_itens: int = 0,
+    valor_total: float = 0.0,
+    notas_concluidas: str = "0/0",
+    valor_ja_lancado: float = 0.0,
+) -> tuple[bool, str]:
+    """Exclui um lote de Nota de Perda (se já salvo) e registra auditoria no Histórico de Exclusões."""
+    if lote_id is not None:
+        ok_del, msg_del = excluir_lote_nota_perda(int(lote_id))
+        if not ok_del:
+            return False, msg_del
+
+    registrar_exclusao_lote_nota_perda(
+        lote_id_original=lote_id,
+        titulo=titulo,
+        origem=origem,
+        operador=operador,
+        motivo=motivo,
+        observacao=observacao,
+        qtd_arquivos=qtd_arquivos,
+        qtd_itens=qtd_itens,
+        valor_total=valor_total,
+        notas_concluidas=notas_concluidas,
+        valor_ja_lancado=valor_ja_lancado,
+    )
+    return True, "Lote excluído e registrado no Histórico de Exclusões!"
+
+
+# ==============================================================================
 # BACKUP INTEGRAL & SINCRONIZAÇÃO (EXCEL E JSON)
 # ==============================================================================
 
@@ -1375,6 +1611,7 @@ def export_full_backup_json(
     df_prod = get_produtos()
     df_nota = get_nota_fiscal()
     df_hist_perda = listar_historico_notas_perda()
+    df_hist_exclusoes = listar_historico_exclusoes_notas_perda()
 
     payload = {
         "schema_version": 2,
@@ -1384,6 +1621,7 @@ def export_full_backup_json(
         "rendimento_estado": rend_state,
         "rendimento_historico": hist_rend.to_dict(orient="records") if not hist_rend.empty else [],
         "notas_perda_historico": df_hist_perda.to_dict(orient="records") if not df_hist_perda.empty else [],
+        "notas_perda_exclusoes_historico": df_hist_exclusoes.to_dict(orient="records") if not df_hist_exclusoes.empty else [],
     }
     return json.dumps(payload, ensure_ascii=False, indent=2, default=str).encode("utf-8")
 
@@ -1518,6 +1756,34 @@ def import_full_backup_json(
                     tolerancia_pct=float(hp.get("tolerancia_pct", 20.0) or 20.0),
                     resumo=resumo_list if isinstance(resumo_list, list) else [],
                     payload=payload_dict if isinstance(payload_dict, dict) else {},
+                )
+            except Exception:
+                pass
+
+    hist_exclusoes = data.get("notas_perda_exclusoes_historico", [])
+    if isinstance(hist_exclusoes, list) and hist_exclusoes:
+        atuais_exc = listar_historico_exclusoes_notas_perda()
+        chaves_exc = set()
+        if not atuais_exc.empty:
+            for _, row in atuais_exc.iterrows():
+                chaves_exc.add((str(row.get("titulo", "")), str(row.get("data_exclusao", ""))[:19]))
+        for he in hist_exclusoes:
+            chave_e = (str(he.get("titulo", "")), str(he.get("data_exclusao", ""))[:19])
+            if chave_e in chaves_exc:
+                continue
+            try:
+                registrar_exclusao_lote_nota_perda(
+                    lote_id_original=he.get("lote_id_original"),
+                    titulo=str(he.get("titulo", "Lote de Perda")),
+                    origem=str(he.get("origem", "Planilha")),
+                    operador=str(he.get("operador", "Admin")),
+                    motivo=str(he.get("motivo", "Backup")),
+                    observacao=str(he.get("observacao", "")),
+                    qtd_arquivos=int(he.get("qtd_arquivos", 0) or 0),
+                    qtd_itens=int(he.get("qtd_itens", 0) or 0),
+                    valor_total=float(he.get("valor_total", 0.0) or 0.0),
+                    notas_concluidas=str(he.get("notas_concluidas", "0/0") or "0/0"),
+                    valor_ja_lancado=float(he.get("valor_ja_lancado", 0.0) or 0.0),
                 )
             except Exception:
                 pass

@@ -277,6 +277,123 @@ class TestNotaPerdaEngine(unittest.TestCase):
                 data_manager.clear_caches()
                 reng.clear_state_cache()
 
+    def test_excluir_lote_excel_registra_historico_sqlite_e_fallback_cloud(self) -> None:
+        import os
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        import data_manager
+
+        orig_db = data_manager.DB_FILE
+        orig_reng_db = reng.DB_FILE
+        orig_dis = os.environ.get("DISABLE_SUPABASE")
+        os.environ["DISABLE_SUPABASE"] = "1"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = os.path.join(tmpdir, "test_exc_hist.db")
+            data_manager.DB_FILE = tmp_db
+            reng.DB_FILE = tmp_db
+            data_manager.clear_caches()
+            reng.clear_state_cache()
+            data_manager.init_db()
+            reng.init_rendimento_tables()
+            try:
+                # 1) SQLite local
+                ok_ins, _, lid = data_manager.salvar_ou_atualizar_lote_nota_perda(
+                    titulo="Lote Excel Errado",
+                    origem="Planilha",
+                    operador="Admin",
+                    qtd_arquivos=3,
+                    qtd_itens=10,
+                    valor_total=950.0,
+                    valor_alvo=350.0,
+                    tolerancia_pct=20.0,
+                    resumo=[{"Feito": True, "Arquivo": "Nota_Perca_001.txt", "Valor": 300.0}],
+                    payload={"notas": []},
+                    lote_id=None,
+                )
+                self.assertTrue(ok_ins)
+                self.assertIsNotNone(lid)
+
+                ok_ex, _ = data_manager.excluir_lote_nota_perda_com_historico(
+                    lote_id=lid,
+                    titulo="Lote Excel Errado",
+                    origem="Planilha",
+                    operador="Admin",
+                    motivo="Carregamento de arquivo Excel errado",
+                    observacao="Subi planilha do mês anterior",
+                    qtd_arquivos=3,
+                    qtd_itens=10,
+                    valor_total=950.0,
+                    notas_concluidas="1/3",
+                    valor_ja_lancado=300.0,
+                )
+                self.assertTrue(ok_ex)
+                self.assertTrue(data_manager.listar_historico_notas_perda().empty)
+
+                df_exc = data_manager.listar_historico_exclusoes_notas_perda()
+                self.assertEqual(len(df_exc), 1)
+                row_e = df_exc.iloc[0]
+                self.assertEqual(row_e["titulo"], "Lote Excel Errado")
+                self.assertEqual(row_e["motivo"], "Carregamento de arquivo Excel errado")
+                self.assertEqual(row_e["observacao"], "Subi planilha do mês anterior")
+                self.assertEqual(row_e["notas_concluidas"], "1/3")
+                self.assertAlmostEqual(float(row_e["valor_ja_lancado"]), 300.0)
+                self.assertAlmostEqual(float(row_e["valor_total"]), 950.0)
+
+                # 2) Fallback cloud (Supabase HTTP 404)
+                fake_resp_404 = MagicMock(status_code=404, text="Not Found")
+                fake_session = MagicMock()
+                fake_session.post.return_value = fake_resp_404
+                fake_session.patch.return_value = fake_resp_404
+                fake_session.get.return_value = fake_resp_404
+                fake_session.delete.return_value = fake_resp_404
+
+                with patch.object(data_manager, "is_supabase_rest", return_value=True), \
+                     patch.object(data_manager, "get_supabase_credentials", return_value=("https://fake.supabase.co", "key")), \
+                     patch.object(data_manager, "get_http_session", return_value=fake_session):
+                    ok_c, _, lid_c = data_manager.salvar_ou_atualizar_lote_nota_perda(
+                        titulo="Lote Cloud Excel",
+                        origem="Planilha",
+                        operador="Admin",
+                        qtd_arquivos=2,
+                        qtd_itens=4,
+                        valor_total=400.0,
+                        valor_alvo=200.0,
+                        tolerancia_pct=20.0,
+                        resumo=[{"Feito": False, "Arquivo": "Nota_Perca_001.txt", "Valor": 200.0}],
+                        payload={"notas": []},
+                        lote_id=None,
+                    )
+                    self.assertTrue(ok_c)
+                    ok_dc, _ = data_manager.excluir_lote_nota_perda_com_historico(
+                        lote_id=lid_c,
+                        titulo="Lote Cloud Excel",
+                        origem="Planilha",
+                        operador="Admin",
+                        motivo="Alteração / correção na planilha Excel",
+                        observacao="Removido item duplicado",
+                        qtd_arquivos=2,
+                        qtd_itens=4,
+                        valor_total=400.0,
+                        notas_concluidas="0/2",
+                        valor_ja_lancado=0.0,
+                    )
+                    self.assertTrue(ok_dc)
+                    self.assertTrue(data_manager.listar_historico_notas_perda().empty)
+
+                    df_exc_cloud = data_manager.listar_historico_exclusoes_notas_perda()
+                    self.assertEqual(len(df_exc_cloud), 1)
+                    self.assertEqual(df_exc_cloud.iloc[0]["titulo"], "Lote Cloud Excel")
+                    self.assertEqual(df_exc_cloud.iloc[0]["motivo"], "Alteração / correção na planilha Excel")
+            finally:
+                data_manager.DB_FILE = orig_db
+                reng.DB_FILE = orig_reng_db
+                if orig_dis is None:
+                    os.environ.pop("DISABLE_SUPABASE", None)
+                else:
+                    os.environ["DISABLE_SUPABASE"] = orig_dis
+                data_manager.clear_caches()
+                reng.clear_state_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -187,6 +187,60 @@ class TestAppFlows(unittest.TestCase):
         self.assertIsNotNone(res_pos["lote_id"])
         self.assertTrue(all(v["feito"] for v in res_pos["status_map"].values()))
 
+    def test_admin_exclui_lote_excel_e_visualiza_historico(self) -> None:
+        import data_manager
+
+        # Garante que um lote criado via Planilha/Excel exiba o botão de exclusão
+        notas_dummy = [[{"codigo": "123", "descricao": "ITEM A", "unidade": "UN", "quantidade": "1", "custo": "10.00", "total": "10.00"}]]
+        ok_ins, _, lid_excel = data_manager.salvar_ou_atualizar_lote_nota_perda(
+            titulo="Lote Planilha Errada AppTest",
+            origem="Planilha",
+            operador="Admin",
+            qtd_arquivos=1,
+            qtd_itens=1,
+            valor_total=10.0,
+            valor_alvo=10.0,
+            tolerancia_pct=20.0,
+            resumo=[{"Feito": False, "Arquivo": "Nota_Perca_001.txt", "Itens": 1, "Valor": 10.0, "Diferença (%)": 0.0, "Dentro da tolerância": True, "Concluído em": "", "Observação": ""}],
+            payload={"notas": notas_dummy, "status_notas": {"Nota_Perca_001.txt": {"feito": False, "concluido_em": "", "obs": ""}}, "filtro_checklist": "todas"},
+            lote_id=None,
+        )
+        self.assertTrue(ok_ins)
+        self.assertIsNotNone(lid_excel)
+
+        at = self._login("Gerência (Admin)", self._admin_pw)
+        at.switch_page("app_pages/notas_perda.py").run(timeout=15)
+        self.assertFalse(at.exception)
+        # O lote Excel pendente é auto-restaurado e exibe o botão de exclusão
+        self.assertEqual(at.session_state["np_resultado"]["lote_id"], lid_excel)
+        self.assertTrue(at.button(key="btn_np_excluir_lote_ativo"))
+        self.assertFalse(at.button(key="btn_np_excluir_retomar").disabled)
+
+        # Executa exclusão com histórico e verifica renderização em notas_perda e historico_analytics
+        ok_ex, _ = data_manager.excluir_lote_nota_perda_com_historico(
+            lote_id=lid_excel,
+            titulo="Lote Planilha Errada AppTest",
+            origem="Planilha",
+            operador="Admin",
+            motivo="Carregamento de arquivo Excel errado",
+            observacao="Teste AppTest",
+            qtd_arquivos=1,
+            qtd_itens=1,
+            valor_total=10.0,
+            notas_concluidas="0/1",
+            valor_ja_lancado=0.0,
+        )
+        self.assertTrue(ok_ex)
+
+        at.switch_page("app_pages/notas_perda.py").run(timeout=15)
+        self.assertFalse(at.exception)
+        df_exc = data_manager.listar_historico_exclusoes_notas_perda()
+        self.assertFalse(df_exc.empty)
+        self.assertIn("Lote Planilha Errada AppTest", df_exc["titulo"].tolist())
+
+        at.switch_page("app_pages/historico_analytics.py").run(timeout=15)
+        self.assertFalse(at.exception)
+
 
 if __name__ == "__main__":
     unittest.main()

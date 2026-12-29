@@ -206,3 +206,65 @@ def dialog_fechar_ciclo_pa(
                 st.rerun()
 
     _modal()
+
+
+def dialog_excluir_lote_perda_excel(
+    titulo_lote: str,
+    origem: str,
+    resumo_progresso: str,
+    valor_total: float,
+    valor_ja_lancado: float,
+    on_confirmar: Callable[[str, str], None],
+    key_suffix: str = "ativo",
+) -> None:
+    """Confirma exclusão de lote criado via Excel registrando motivo no Histórico de Exclusões."""
+
+    @st.dialog("Excluir lote de perda (Excel)")
+    def _modal() -> None:
+        st.error(
+            f"Deseja excluir o lote **{titulo_lote}**?\n\n"
+            f"- **Origem:** `{origem}`\n"
+            f"- **Valor Total:** `R$ {valor_total:,.2f}`\n"
+            f"- **Progresso:** `{resumo_progresso}`"
+        )
+        if valor_ja_lancado > 0:
+            st.warning(
+                f"Atenção: já existem notas marcadas como lançadas no ERP "
+                f"totalizando **R$ {valor_ja_lancado:,.2f}**. O registro dessa exclusão "
+                "ficará salvo no Histórico de Exclusões para auditoria.",
+                title="Notas já marcadas como feitas",
+            )
+
+        motivo_sel = st.selectbox(
+            "Motivo da exclusão / alteração:",
+            options=[
+                "Carregamento de arquivo Excel errado",
+                "Alteração / correção na planilha Excel",
+                "Mapeamento incorreto de colunas",
+                "Parâmetros de fracionamento alterados",
+                "Outro motivo",
+            ],
+            key=f"dlg_exc_np_motivo_{key_suffix}",
+        )
+        obs_in = st.text_input(
+            "Observação (opcional):",
+            placeholder="Ex.: Planilha corrigida sem itens duplicados",
+            key=f"dlg_exc_np_obs_{key_suffix}",
+        )
+
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("Cancelar", key=f"dlg_exc_np_cancel_{key_suffix}", width="stretch"):
+                st.rerun()
+        with c2:
+            if st.button(
+                "Sim, excluir lote",
+                key=f"dlg_exc_np_ok_{key_suffix}",
+                type="primary",
+                icon=":material/delete:",
+                width="stretch",
+            ):
+                on_confirmar(motivo_sel, obs_in.strip())
+                st.rerun()
+
+    _modal()

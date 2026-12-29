@@ -334,17 +334,100 @@ with tab_perdas_hist:
                     )
             with c_np2:
                 if st.button("Excluir Lote do Histórico", icon=":material/delete:", width="stretch", key="btn_del_np_hist"):
-                    def _do_del_np() -> None:
-                        ok, msg = data_manager.excluir_lote_nota_perda(sel_np_id)
-                        if ok:
-                            st.toast(msg, icon=":material/delete:")
-                        else:
-                            st.error(msg)
+                    origem_lote_h = str(lote_np.get("origem", "") or "")
+                    eh_excel_h = origem_lote_h.strip().lower() in ("planilha", "excel", "upload") or ("planilha" in origem_lote_h.lower()) or ("excel" in origem_lote_h.lower())
+                    if eh_excel_h:
+                        try:
+                            res_j_del = json.loads(lote_np["resumo_json"]) if isinstance(lote_np["resumo_json"], str) else (lote_np["resumo_json"] or [])
+                        except Exception:
+                            res_j_del = []
+                        try:
+                            pay_j_del = json.loads(lote_np["payload_json"]) if isinstance(lote_np["payload_json"], str) else (lote_np["payload_json"] or {})
+                        except Exception:
+                            pay_j_del = {}
+                        s_m_del = npe.extrair_status_notas_do_historico(pay_j_del, res_j_del)
+                        prog_del = npe.calcular_progresso_lote_perda(res_j_del, status_map=s_m_del)
 
-                    dialogs.dialog_confirmar_acao(
-                        "Excluir lote de Notas de Perda",
-                        f"Deseja excluir permanentemente o lote **{lote_np['titulo']}** do histórico?",
-                        "Sim, excluir lote",
-                        _do_del_np,
-                        tipo_alerta="error",
-                    )
+                        def _do_del_np_excel(motivo: str, obs: str) -> None:
+                            ok, msg = data_manager.excluir_lote_nota_perda_com_historico(
+                                lote_id=int(sel_np_id),
+                                titulo=str(lote_np.get("titulo", "Lote de Perda")),
+                                origem=origem_lote_h or "Planilha",
+                                operador=operador,
+                                motivo=motivo,
+                                observacao=obs,
+                                qtd_arquivos=int(prog_del["total_arquivos"]),
+                                qtd_itens=int(lote_np.get("qtd_itens", 0) or 0),
+                                valor_total=float(prog_del["valor_total"]),
+                                notas_concluidas=f"{prog_del['feitos_qtd']}/{prog_del['total_arquivos']}",
+                                valor_ja_lancado=float(prog_del["valor_feito"]),
+                            )
+                            if ok:
+                                st.toast(msg, icon=":material/delete:")
+                            else:
+                                st.error(msg)
+
+                        dialogs.dialog_excluir_lote_perda_excel(
+                            titulo_lote=str(lote_np.get("titulo", "Lote de Perda")),
+                            origem=origem_lote_h or "Planilha",
+                            resumo_progresso=f"{prog_del['feitos_qtd']}/{prog_del['total_arquivos']}",
+                            valor_total=float(prog_del["valor_total"]),
+                            valor_ja_lancado=float(prog_del["valor_feito"]),
+                            on_confirmar=_do_del_np_excel,
+                            key_suffix=f"hist_{sel_np_id}",
+                        )
+                    else:
+                        def _do_del_np() -> None:
+                            ok, msg = data_manager.excluir_lote_nota_perda(sel_np_id)
+                            if ok:
+                                st.toast(msg, icon=":material/delete:")
+                            else:
+                                st.error(msg)
+
+                        dialogs.dialog_confirmar_acao(
+                            "Excluir lote de Notas de Perda",
+                            f"Deseja excluir permanentemente o lote **{lote_np['titulo']}** do histórico?",
+                            "Sim, excluir lote",
+                            _do_del_np,
+                            tipo_alerta="error",
+                        )
+
+    st.divider()
+    st.markdown("##### Histórico de Exclusões / Alterações de Lotes (Excel)")
+    df_exc_hist = data_manager.listar_historico_exclusoes_notas_perda()
+    if df_exc_hist.empty:
+        st.caption("Nenhum lote importado via Excel foi excluído ou alterado até o momento.")
+    else:
+        df_exc_hist_view = pd.DataFrame(
+            {
+                "Data/Hora": df_exc_hist["data_exclusao"].astype(str).str.slice(0, 16),
+                "Lote #": df_exc_hist["lote_id_original"].apply(lambda v: f"#{int(v)}" if pd.notna(v) else "Rascunho"),
+                "Título": df_exc_hist["titulo"].astype(str),
+                "Motivo": df_exc_hist["motivo"].astype(str),
+                "Observação": df_exc_hist["observacao"].fillna("").astype(str).replace("", "-"),
+                "Operador": df_exc_hist["operador"].fillna("-").astype(str),
+                "Arquivos": df_exc_hist["qtd_arquivos"].fillna(0).astype(int),
+                "Progresso Anterior": df_exc_hist["notas_concluidas"].fillna("0/0").astype(str),
+                "Valor Total (R$)": df_exc_hist["valor_total"].fillna(0.0).astype(float).round(2),
+                "Já Lançado (R$)": df_exc_hist["valor_ja_lancado"].fillna(0.0).astype(float).round(2),
+            }
+        )
+        st.dataframe(
+            df_exc_hist_view,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "Valor Total (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
+                "Já Lançado (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
+            },
+            alt="Histórico de exclusões e alterações de lotes de notas de perda criados via Excel",
+        )
+        st.download_button(
+            "Baixar Histórico de Exclusões (.csv)",
+            data=df_exc_hist_view.to_csv(index=False, sep=";").encode("utf-8-sig"),
+            file_name="Historico_Exclusoes_Lotes_Perda.csv",
+            mime="text/csv",
+            icon=":material/download:",
+            width="stretch",
+            key="dl_hist_exclusoes_csv",
+        )
