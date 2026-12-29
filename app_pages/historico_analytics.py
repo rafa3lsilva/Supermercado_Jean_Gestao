@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import altair as alt
 import pandas as pd
@@ -11,6 +12,11 @@ import data_manager
 import nota_perda_engine as npe
 import rendimento_engine as reng
 from core import auth, dialogs, styles
+
+if not hasattr(data_manager, "listar_historico_exclusoes_notas_perda") or not hasattr(data_manager, "excluir_lote_nota_perda_com_historico"):
+    importlib.reload(data_manager)
+if not hasattr(dialogs, "dialog_excluir_lote_perda_excel"):
+    importlib.reload(dialogs)
 
 auth.require_admin()
 operador = auth.current_operator()
